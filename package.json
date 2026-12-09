@@ -1,1 +1,19 @@
-{"name":"hisabbook","private":true,"type":"module","scripts":{"dev":"wrangler dev","deploy":"wrangler deploy","test":"node --test worker.test.js","test:rules":"firebase emulators:exec --only firestore --project hisab-book-33f62 \"node --test test-rules/rules.test.mjs\""},"devDependencies":{"@firebase/rules-unit-testing":"^6.0.0","wrangler":"^4.0.0"},"dependencies":{"@cloudflare/puppeteer":"^2.0.1"}}
+{
+  "name": "hisabbook",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node server.js",
+    "start": "node server.js",
+    "build": "node --check server.js && node --check worker.js",
+    "lint": "node --check server.js && node --check worker.js && node --check browser-providers.js && node --check public/app.js && node --check public/ledger-logic.js && node --check public/firebase-config.js",
+    "test": "node --test worker.test.js",
+    "test:rules": "firebase emulators:exec --only firestore --project hisab-book-33f62 \"node --test test-rules/rules.test.mjs\""
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^6.0.0"
+  },
+  "dependencies": {
+    "express": "^5.3.0"
+  }
+}

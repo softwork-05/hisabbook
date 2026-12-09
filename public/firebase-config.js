@@ -11,9 +11,19 @@ export const FIREBASE_CONFIG = {
 // Deployed Cloudflare Worker origin for cross-origin API calls from GitHub Pages.
 export const WORKER_ORIGIN = 'https://hisabbook.hyjano040.workers.dev';
 
+export function isLocalOrSameOriginApiHost(host = typeof location !== 'undefined' ? location.hostname : '') {
+  return (
+    !host ||
+    host === '127.0.0.1' ||
+    host === 'localhost' ||
+    host.endsWith('.workers.dev') ||
+    host.endsWith('.run.app')
+  );
+}
+
 export function resolveApiBase() {
   const host = typeof location !== 'undefined' ? location.hostname : '';
-  if (!host || host === '127.0.0.1' || host === 'localhost' || host.endsWith('.workers.dev')) {
+  if (isLocalOrSameOriginApiHost(host)) {
     return '';
   }
   return WORKER_ORIGIN.replace(/\/+$/, '');

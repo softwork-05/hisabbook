@@ -1,4 +1,6 @@
-import puppeteer from '@cloudflare/puppeteer';
+// Stripped for Node.js runtime: @cloudflare/puppeteer is only used in Cloudflare Browser Rendering
+// import puppeteer from '@cloudflare/puppeteer';
+const puppeteer = null;
 
 const DESKTOP_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';

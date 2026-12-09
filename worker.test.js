@@ -844,6 +844,7 @@ test('firestore.rules enforces household membership, non-escalation, 100% splits
   assert.ok(rules.includes("!('password' in obj)"));
   assert.ok(rules.includes("!('sessionToken' in obj)"));
   assert.ok(rules.includes('isLegacyOwnerData'));
+  assert.ok(!/allow\s+read\s*,\s*create\s*:[^;]*request\.resource/.test(rules));
 });
 
 test('resolveHouseholdRole restores legacy owners and never defaults unknown role to cousin', () => {

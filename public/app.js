@@ -33,7 +33,7 @@ import {
   deleteField,
   serverTimestamp
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
-import { FIREBASE_CONFIG, resolveApiBase } from './firebase-config.js';
+import { FIREBASE_CONFIG, resolveApiBase, isLocalOrSameOriginApiHost } from './firebase-config.js';
 import {
   PROVIDER_ORDER,
   DEFAULT_PROVIDERS,
@@ -97,7 +97,8 @@ const state = {
   user: null,
   householdId: '',
   household: null,
-  role: 'owner',
+  role: 'unknown',
+  householdReady: false,
   providers: structuredClone(DEFAULT_PROVIDERS),
   monthsByKey: {},
   reimbursements: [],
@@ -111,6 +112,40 @@ const state = {
   householdUnsubs: [],
   personalUnsubs: []
 };
+
+function isHouseholdReady() {
+  return Boolean(
+    state.user &&
+      state.householdId &&
+      state.household &&
+      state.householdReady &&
+      (state.role === 'owner' || state.role === 'cousin')
+  );
+}
+
+function isAuthorizedOwner() {
+  return isHouseholdReady() && state.role === 'owner';
+}
+
+async function runFirestoreStep(step, path, fn) {
+  console.info(`[HisabBook][Firestore] -> ${step}`, { path, uid: state.user?.uid || '' });
+  try {
+    const res = await fn();
+    console.info(`[HisabBook][Firestore] OK ${step}`, { path });
+    return res;
+  } catch (err) {
+    const code = err?.code || 'unknown';
+    const message = err?.message || String(err);
+    console.error(`[HisabBook][Firestore] FAILED ${step}`, { path, code, message, err });
+    const wrapped = new Error(`${message} (step: ${step}, path: ${path}, code: ${code})`);
+    wrapped.code = code;
+    wrapped.step = step;
+    wrapped.firestorePath = path;
+    wrapped.originalMessage = message;
+    wrapped.cause = err;
+    throw wrapped;
+  }
+}
 
 function el(tag, text, parent, cls = '') {
   const e = document.createElement(tag);
@@ -133,21 +168,26 @@ async function sha256Hex(str) {
 }
 
 function applyRoleTheme() {
-  const isCousin = state.role === 'cousin';
-  const isOwner = state.role === 'owner';
+  const ready = isHouseholdReady();
+  const isCousin = ready && state.role === 'cousin';
+  const isOwner = ready && state.role === 'owner';
   document.body.classList.toggle('theme-cousin', isCousin);
   $('roleBadge').textContent = isCousin
     ? 'Cousin (Receivable)'
     : isOwner
       ? 'Owner (Payable)'
-      : state.householdId
-        ? 'Role Unverified'
-        : 'Pending Setup';
+      : state.householdId && !state.household
+        ? 'Connecting…'
+        : state.householdId
+          ? 'Role Unverified'
+          : 'Pending Setup';
   $('roleBadge').className = isCousin ? 'badge info' : isOwner ? 'badge ok' : 'badge warn';
   $('householdSubtitle').textContent = state.household?.name
     ? `${state.household.name} · Shared household ledger`
     : 'Shared household utility ledger';
   $('openPayModalBtn').hidden = !isOwner;
+  $('openPayModalBtn').disabled = !isOwner;
+  $('fetchAll').disabled = !ready;
   $('inviteOwnerControls').hidden = !isOwner;
 }
 
@@ -257,7 +297,7 @@ function renderHeroAndPending(month, summary) {
   if (summary.duplicateCount > 0) metaParts.push(`${summary.duplicateCount} duplicate invoice excluded`);
   $('complete').textContent = metaParts.join(' · ');
 
-  $('openPayModalBtn').disabled = summary.remainingOwedByOwner <= 0.01;
+  $('openPayModalBtn').disabled = !isAuthorizedOwner() || summary.remainingOwedByOwner <= 0.01;
 
   // Pending reimbursements confirmation panel
   const pendingConfirmations = state.reimbursements.filter(
@@ -377,7 +417,8 @@ function renderDashboard() {
     );
 
     const actions = el('div', '', card, 'card-actions');
-    if (known && !isCousin && !b.duplicateOf && bs && bs.remainingShare > 0.01 && summary.remainingOwedByOwner > 0.01) {
+    const ready = isHouseholdReady();
+    if (known && isAuthorizedOwner() && !b.duplicateOf && bs && bs.remainingShare > 0.01 && summary.remainingOwedByOwner > 0.01) {
       const payThisBtn = el('button', `Mark as Paid (Rs. ${money(Math.min(bs.remainingShare, summary.remainingOwedByOwner))})`, actions, 'sm');
       payThisBtn.type = 'button';
       payThisBtn.onclick = () =>
@@ -390,6 +431,7 @@ function renderDashboard() {
     if (p.id !== 'security' && p.account) {
       const refetchBtn = el('button', known ? '↻ Re-fetch' : '↻ Fetch bill', actions, 'secondary sm');
       refetchBtn.type = 'button';
+      refetchBtn.disabled = !ready;
       refetchBtn.onclick = () => fetchProvidersFlow([p], { force: true });
     }
 
@@ -404,23 +446,29 @@ function renderDashboard() {
       amtInput.step = '0.01';
       amtInput.placeholder = 'Original monthly bill (PKR)';
       amtInput.value = known ? b.amount : '';
+      amtInput.disabled = !ready;
 
       const dueInput = el('input', '', form);
       dueInput.type = 'date';
       dueInput.value = b?.due || '';
+      dueInput.disabled = !ready;
 
       const invMonthInput = el('input', '', form);
       invMonthInput.type = 'month';
       invMonthInput.value = b?.invoiceMonth || month;
+      invMonthInput.disabled = !ready;
 
       const provPayInput = el('input', '', form);
       provPayInput.type = 'text';
       provPayInput.placeholder = 'Provider status (e.g. Paid / Unpaid)';
       provPayInput.value = b?.providerPaymentStatus || '';
+      provPayInput.disabled = !ready;
 
       const saveBtn = el('button', 'Save shared bill', form, 'full sm');
       saveBtn.type = 'button';
+      saveBtn.disabled = !ready;
       saveBtn.onclick = async () => {
+        if (!isHouseholdReady()) return;
         const val = +amtInput.value;
         if (!Number.isFinite(val) || val <= 0) return;
         await saveBillToHousehold(month, p, {
@@ -578,7 +626,7 @@ function renderMembers() {
     el('strong', m.displayName || m.email || m.uid, info);
     el('div', `${m.email || ''} · Role: ${m.role === 'owner' ? 'Owner' : 'Cousin'}`, info, 'meta-line');
 
-    if (state.role === 'owner' && m.uid !== hh.ownerUid) {
+    if (isAuthorizedOwner() && m.uid !== hh.ownerUid) {
       const revBtn = el('button', 'Revoke Access', row, 'danger sm');
       revBtn.type = 'button';
       revBtn.onclick = () => revokeHouseholdMember(m);
@@ -587,7 +635,7 @@ function renderMembers() {
 
   const invEl = $('invitationsList');
   invEl.replaceChildren();
-  if (state.role === 'owner' && state.invitations.length) {
+  if (isAuthorizedOwner() && state.invitations.length) {
     el('h4', 'Sent Invitations', invEl, 'field-label');
     for (const inv of state.invitations) {
       const row = el('div', '', invEl, 'member-row');
@@ -611,7 +659,7 @@ const PROVIDER_PLACEHOLDERS = {
 };
 
 function markSettingsDirty() {
-  if (state.role !== 'owner') return;
+  if (!isAuthorizedOwner()) return;
   state.settingsDirty = true;
   const msgEl = $('settingsError');
   msgEl.style.color = 'var(--warn)';
@@ -633,13 +681,15 @@ function attachToggleField(parent, inputEl, initialHidden = false) {
 }
 
 function renderSettingsForm({ force = false } = {}) {
-  const isOwner = Boolean(state.householdId) && state.role === 'owner';
+  const isOwner = isAuthorizedOwner();
   const rolePill = $('settingsRolePill');
-  rolePill.textContent = !state.householdId
+  rolePill.textContent = !state.householdId || !state.household
     ? 'Waiting for household'
     : isOwner
       ? 'Owner · Editable'
-      : 'Cousin · Read-only';
+      : state.role === 'cousin'
+        ? 'Cousin · Read-only'
+        : 'Role Unverified';
   rolePill.className = isOwner ? 'badge ok' : 'badge info';
 
   const hhNameEl = $('householdNameInput');
@@ -809,14 +859,14 @@ $('resetSettingsBtn').onclick = () => {
 
 $('save').onclick = async () => {
   const errEl = $('settingsError');
-  if (!state.householdId) {
+  if (!isHouseholdReady()) {
     errEl.style.color = 'var(--danger)';
-    errEl.textContent = 'No active household found yet.';
+    errEl.textContent = 'Household sync is not ready yet. Please resolve any setup error first.';
     return;
   }
-  if (state.role !== 'owner') {
+  if (!isAuthorizedOwner()) {
     errEl.style.color = 'var(--danger)';
-    errEl.textContent = 'Only the household owner can save settings.';
+    errEl.textContent = 'Only the verified household owner can save settings.';
     return;
   }
 
@@ -861,22 +911,27 @@ $('save').onclick = async () => {
   saveBtn.textContent = 'Saving…';
   setSyncStatus('Saving…');
   try {
-    await Promise.all([
-      setDoc(
-        doc(db, 'households', state.householdId, 'settings', 'config'),
-        { providers: next, updatedAt: serverTimestamp() },
-        { merge: true }
-      ),
-      updateDoc(doc(db, 'households', state.householdId), {
-        name: newName,
-        updatedAt: serverTimestamp()
-      })
-    ]);
+    await runFirestoreStep('save-household-settings', `households/${state.householdId}/settings/config`, () =>
+      Promise.all([
+        setDoc(
+          doc(db, 'households', state.householdId, 'settings', 'config'),
+          { providers: next, updatedAt: serverTimestamp() },
+          { merge: true }
+        ),
+        updateDoc(doc(db, 'households', state.householdId), {
+          name: newName,
+          updatedAt: serverTimestamp()
+        })
+      ])
+    );
+    state.providers = next;
+    if (state.household) state.household.name = newName;
     state.settingsDirty = false;
     errEl.style.color = 'var(--ok)';
     errEl.textContent = 'Saved to Firebase ✓';
     setSyncStatus('Synced live');
     $('notice').textContent = 'Household settings saved and synced.';
+    renderAll();
   } catch (err) {
     errEl.style.color = 'var(--danger)';
     errEl.textContent = `Save failed: ${err.message}`;
@@ -888,29 +943,34 @@ $('save').onclick = async () => {
 };
 
 async function persistSharedMonth(month, billsMap) {
-  if (!state.householdId) return;
+  if (!isHouseholdReady()) {
+    throw new Error('Cannot save month data before household synchronization completes.');
+  }
   const normalized = normalizeMonthBills(month, billsMap, state.providers, state.monthsByKey);
   const summary = computeHouseholdMonthSummary(month, normalized, state.reimbursements, state.providers);
 
+  setSyncStatus('Saving…');
+  await runFirestoreStep('persist-shared-month', `households/${state.householdId}/months/${month}`, () =>
+    setDoc(
+      doc(db, 'households', state.householdId, 'months', month),
+      {
+        month,
+        bills: stripSensitive(normalized),
+        totals: summary,
+        updatedAt: serverTimestamp()
+      },
+      { merge: true }
+    )
+  );
   state.monthsByKey[month] = { month, bills: normalized, totals: summary };
   renderAll();
-
-  setSyncStatus('Saving…');
-  await setDoc(
-    doc(db, 'households', state.householdId, 'months', month),
-    {
-      month,
-      bills: stripSensitive(normalized),
-      totals: summary,
-      updatedAt: serverTimestamp()
-    },
-    { merge: true }
-  );
   setSyncStatus('Synced live');
 }
 
 async function saveBillToHousehold(month, providerObj, data) {
-  if (!state.householdId) return;
+  if (!isHouseholdReady()) {
+    throw new Error('Cannot record bill before household synchronization completes.');
+  }
   const currentBills = { ...(state.monthsByKey[month]?.bills || {}) };
   const ownerShare = providerObj.ownerShare;
   const cousinShare = providerObj.cousinShare;
@@ -937,27 +997,33 @@ async function saveBillToHousehold(month, providerObj, data) {
   currentBills[providerObj.id] = billEntry;
   await persistSharedMonth(month, currentBills);
 
-  await addDoc(collection(db, 'households', state.householdId, 'history'), {
-    provider: providerObj.id,
-    reimbursementMonth: month,
-    invoiceMonth,
-    amount: billEntry.amount,
-    ownerShareAmount: billEntry.ownerShareAmount,
-    cousinShareAmount: billEntry.cousinShareAmount,
-    due: billEntry.due,
-    providerPaymentStatus: billEntry.providerPaymentStatus,
-    duplicateOf: billEntry.duplicateOf,
-    fingerprint: billEntry.fingerprint,
-    source: billEntry.source,
-    actorUid: state.user?.uid || '',
-    actorLabel: formatMemberLabel(state.user?.uid),
-    recordedAt: serverTimestamp()
-  });
+  await runFirestoreStep('append-bill-history', `households/${state.householdId}/history`, () =>
+    addDoc(collection(db, 'households', state.householdId, 'history'), {
+      provider: providerObj.id,
+      reimbursementMonth: month,
+      invoiceMonth,
+      amount: billEntry.amount,
+      ownerShareAmount: billEntry.ownerShareAmount,
+      cousinShareAmount: billEntry.cousinShareAmount,
+      due: billEntry.due,
+      providerPaymentStatus: billEntry.providerPaymentStatus,
+      duplicateOf: billEntry.duplicateOf,
+      fingerprint: billEntry.fingerprint,
+      source: billEntry.source,
+      actorUid: state.user?.uid || '',
+      actorLabel: formatMemberLabel(state.user?.uid),
+      recordedAt: serverTimestamp()
+    })
+  );
 
   return billEntry;
 }
 
 function openPaymentModal({ billId = 'monthly_all', suggestedAmount } = {}) {
+  if (!isAuthorizedOwner()) {
+    $('notice').textContent = 'Only the verified household owner can record a reimbursement after household sync.';
+    return;
+  }
   const month = $('month').value || currentCalendarMonth();
   const bills = normalizeMonthBills(month, state.monthsByKey[month]?.bills || {}, state.providers, state.monthsByKey);
   const summary = computeHouseholdMonthSummary(month, bills, state.reimbursements, state.providers);
@@ -999,6 +1065,7 @@ function openPaymentModal({ billId = 'monthly_all', suggestedAmount } = {}) {
 
   $('paymentForm').onsubmit = async (e) => {
     e.preventDefault();
+    if (!isAuthorizedOwner()) return;
     $('payStatus').textContent = '';
     const target = select.value;
     const maxAllowed =
@@ -1021,17 +1088,19 @@ function openPaymentModal({ billId = 'monthly_all', suggestedAmount } = {}) {
     const submitBtn = $('paySubmit');
     submitBtn.disabled = true;
     try {
-      await addDoc(collection(db, 'households', state.householdId, 'reimbursements'), {
-        month,
-        billId: target,
-        amount: check.amount,
-        paidDate: $('payDate').value || todayIso(),
-        note: $('payNote').value.trim(),
-        paidByUid: state.user.uid,
-        status: 'pending_confirmation',
-        clientNonce: crypto.randomUUID(),
-        createdAt: serverTimestamp()
-      });
+      await runFirestoreStep('create-reimbursement', `households/${state.householdId}/reimbursements`, () =>
+        addDoc(collection(db, 'households', state.householdId, 'reimbursements'), {
+          month,
+          billId: target,
+          amount: check.amount,
+          paidDate: $('payDate').value || todayIso(),
+          note: $('payNote').value.trim(),
+          paidByUid: state.user.uid,
+          status: 'pending_confirmation',
+          clientNonce: crypto.randomUUID(),
+          createdAt: serverTimestamp()
+        })
+      );
       modal.close();
       $('notice').textContent = `Submitted Rs. ${money(check.amount)} payment — awaiting cousin confirmation.`;
     } catch (err) {
@@ -1047,13 +1116,15 @@ function openPaymentModal({ billId = 'monthly_all', suggestedAmount } = {}) {
 $('openPayModalBtn').onclick = () => openPaymentModal();
 
 async function respondToReimbursement(pay, nextStatus) {
-  if (!state.householdId || pay.paidByUid === state.user?.uid) return;
+  if (!isHouseholdReady() || pay.paidByUid === state.user?.uid) return;
   setSyncStatus('Updating…');
-  await updateDoc(doc(db, 'households', state.householdId, 'reimbursements', pay.id), {
-    status: nextStatus,
-    confirmedByUid: state.user.uid,
-    confirmedAt: new Date().toISOString()
-  });
+  await runFirestoreStep('respond-reimbursement', `households/${state.householdId}/reimbursements/${pay.id}`, () =>
+    updateDoc(doc(db, 'households', state.householdId, 'reimbursements', pay.id), {
+      status: nextStatus,
+      confirmedByUid: state.user.uid,
+      confirmedAt: new Date().toISOString()
+    })
+  );
   setSyncStatus('Synced live');
   $('notice').textContent =
     nextStatus === 'confirmed'
@@ -1062,14 +1133,16 @@ async function respondToReimbursement(pay, nextStatus) {
 }
 
 async function cancelPendingReimbursement(pay) {
-  if (!state.householdId || pay.paidByUid !== state.user?.uid) return;
-  await updateDoc(doc(db, 'households', state.householdId, 'reimbursements', pay.id), {
-    status: 'cancelled'
-  });
+  if (!isHouseholdReady() || pay.paidByUid !== state.user?.uid) return;
+  await runFirestoreStep('cancel-reimbursement', `households/${state.householdId}/reimbursements/${pay.id}`, () =>
+    updateDoc(doc(db, 'households', state.householdId, 'reimbursements', pay.id), {
+      status: 'cancelled'
+    })
+  );
 }
 
 $('sendInviteBtn').onclick = async () => {
-  if (state.role !== 'owner' || !state.householdId) return;
+  if (!isAuthorizedOwner()) return;
   const email = $('inviteEmailInput').value.trim().toLowerCase();
   $('inviteStatus').textContent = '';
   if (!/^[^/\s@]+@[^/\s@]+\.[^/\s@]+$/.test(email)) {
@@ -1225,8 +1298,8 @@ async function callWorkerApi(payload, opts = {}) {
   const user = auth.currentUser;
   if (!user) throw new Error('Please sign in with Google first');
   const base = resolveApiBase();
-  const host = location.hostname;
-  if (!base && host !== '127.0.0.1' && host !== 'localhost' && !host.endsWith('.workers.dev')) {
+  const host = window.location.hostname;
+  if (!base && !isLocalOrSameOriginApiHost(host)) {
     throw new Error('Cloudflare Worker API URL is not connected in firebase-config.js yet.');
   }
 
@@ -1410,7 +1483,7 @@ function promptCaptchaModal(accountObj, month, allowLatest, initialChallenge) {
 }
 
 async function fetchProvidersFlow(targetProviders, { force = false } = {}) {
-  if (!state.user || !state.householdId) return;
+  if (!isHouseholdReady()) return;
   const btn = $('fetchAll');
   btn.disabled = true;
   const month = $('month').value || currentCalendarMonth();
@@ -1557,46 +1630,8 @@ function updateLocalMigrationHint() {
   }
 }
 
-async function backupAndBootstrapOwnerHousehold(user) {
-  const uid = user.uid;
-  const { localAccounts, localRecords } = readLegacyLocalData();
-
-  // Gather any prior single-user Firestore data before creating shared household
-  const oldCfgSnap = await getDoc(doc(db, 'users', uid, 'settings', 'config'));
-  const oldMonthsSnap = await getDocs(collection(db, 'users', uid, 'months'));
-  const oldHistorySnap = await getDocs(collection(db, 'users', uid, 'history'));
-
-  const personalMonths = {};
-  oldMonthsSnap.forEach((d) => {
-    personalMonths[d.id] = d.data();
-  });
-  const personalHistory = [];
-  oldHistorySnap.forEach((d) => personalHistory.push(d.data()));
-
-  const hasPriorData =
-    oldCfgSnap.exists() ||
-    Object.keys(personalMonths).length > 0 ||
-    localAccounts !== null ||
-    localRecords !== null;
-
-  // Save non-destructive backup snapshot prior to household migration
-  if (hasPriorData) {
-    const backupRef = doc(db, 'users', uid, 'backups', 'pre_household_v1');
-    const existingBackup = await getDoc(backupRef);
-    if (!existingBackup.exists()) {
-      await setDoc(backupRef, {
-        createdAt: new Date().toISOString(),
-        settingsSnapshot: stripSensitive(oldCfgSnap.exists() ? oldCfgSnap.data() : null),
-        monthsSnapshot: stripSensitive(personalMonths),
-        legacyLocalAccounts: stripSensitive(localAccounts),
-        legacyLocalRecords: stripSensitive(localRecords)
-      });
-    }
-  }
-
-  // Merge providers config from personal Firestore + localStorage
+function buildProvidersFromLegacySources(remoteProviders = {}, localAccounts = null, androidAccounts = []) {
   const providers = structuredClone(DEFAULT_PROVIDERS);
-  const remoteProviders = oldCfgSnap.exists() ? oldCfgSnap.data()?.providers || {} : {};
   for (const id of PROVIDER_ORDER) {
     const src = stripSensitive(remoteProviders[id] || {});
     const ownerShare = Number.isFinite(src.ownerShare)
@@ -1620,68 +1655,137 @@ async function backupAndBootstrapOwnerHousehold(user) {
       if (acc.id === 'nayatel' && !providers.nayatel.ntlno && clean.ntlno) providers.nayatel.ntlno = clean.ntlno;
     }
   }
+  if (Array.isArray(androidAccounts)) {
+    for (const acc of androidAccounts) {
+      const id = String(acc?.provider || acc?.providerId || acc?.id || '').toLowerCase();
+      if (!providers[id] || id === 'security') continue;
+      const accountNo = String(acc?.account || acc?.accountNumber || acc?.consumerNo || acc?.refNo || '').trim();
+      if (!providers[id].account && accountNo) providers[id].account = accountNo;
+      if (id === 'nayatel' && !providers.nayatel.ntlno && acc?.ntlno) providers.nayatel.ntlno = String(acc.ntlno).trim();
+    }
+  }
+  return providers;
+}
 
-  const hid = `hh_${uid}`;
-  await setDoc(doc(db, 'households', hid), {
-    name: 'Shared Household',
-    ownerUid: uid,
-    memberIds: [uid],
-    members: {
-      [uid]: {
-        uid,
-        email: user.email || '',
-        displayName: user.displayName || '',
-        photoURL: user.photoURL || '',
-        role: 'owner',
-        joinedAt: new Date().toISOString()
-      }
-    },
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp()
-  });
-
-  await setDoc(doc(db, 'households', hid, 'settings', 'config'), {
-    providers,
-    updatedAt: serverTimestamp()
-  });
-
-  // Merge monthly bills from personal Firestore + legacy localStorage
+function collectLegacyMonths(personalMonths = {}, localRecords = null, providers = DEFAULT_PROVIDERS) {
   const mergedMonths = {};
-  for (const [m, mData] of Object.entries(personalMonths)) {
-    mergedMonths[m] = { ...(mData?.bills || {}) };
+  for (const [m, mData] of Object.entries(personalMonths || {})) {
+    if (/^\d{4}-(0[1-9]|1[0-2])$/.test(m)) {
+      mergedMonths[m] = { ...(mData?.bills || {}) };
+    }
   }
   if (localRecords && typeof localRecords === 'object') {
     for (const [k, r] of Object.entries(localRecords)) {
       const match = k.match(/^(\d{4}-\d{2}):([a-z]+):(.*)$/);
       if (!match || !r || !Number.isFinite(r.amount) || r.amount <= 0) continue;
       const [, m, provId, acc] = match;
-      if (!DEFAULT_PROVIDERS[provId]) continue;
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(m) || !DEFAULT_PROVIDERS[provId]) continue;
       mergedMonths[m] = mergedMonths[m] || {};
       if (!mergedMonths[m][provId]) {
         mergedMonths[m][provId] = stripSensitive({
           ...r,
-          account: acc || providers[provId].account || '',
+          account: acc || providers[provId]?.account || '',
           invoiceMonth: r.invoiceMonth || m
         });
       }
     }
   }
+  return mergedMonths;
+}
+
+async function backupAndBootstrapOwnerHousehold(user) {
+  const uid = user.uid;
+  const { localAccounts, localRecords } = readLegacyLocalData();
+
+  const [oldCfgSnap, oldMonthsSnap] = await Promise.all([
+    runFirestoreStep('read-legacy-user-settings', `users/${uid}/settings/config`, () =>
+      getDoc(doc(db, 'users', uid, 'settings', 'config'))
+    ),
+    runFirestoreStep('read-legacy-user-months', `users/${uid}/months`, () =>
+      getDocs(collection(db, 'users', uid, 'months'))
+    )
+  ]);
+
+  const personalMonths = {};
+  oldMonthsSnap.forEach((d) => {
+    personalMonths[d.id] = d.data();
+  });
+
+  const hasPriorData =
+    oldCfgSnap.exists() ||
+    Object.keys(personalMonths).length > 0 ||
+    localAccounts !== null ||
+    localRecords !== null;
+
+  if (hasPriorData) {
+    const backupPath = `users/${uid}/backups/pre_household_v1`;
+    const backupRef = doc(db, 'users', uid, 'backups', 'pre_household_v1');
+    const existingBackup = await runFirestoreStep('read-migration-backup', backupPath, () => getDoc(backupRef));
+    if (!existingBackup.exists()) {
+      await runFirestoreStep('write-migration-backup', backupPath, () =>
+        setDoc(backupRef, {
+          createdAt: new Date().toISOString(),
+          settingsSnapshot: stripSensitive(oldCfgSnap.exists() ? oldCfgSnap.data() : null),
+          monthsSnapshot: stripSensitive(personalMonths),
+          legacyLocalAccounts: stripSensitive(localAccounts),
+          legacyLocalRecords: stripSensitive(localRecords)
+        })
+      );
+    }
+  }
+
+  const remoteProviders = oldCfgSnap.exists() ? oldCfgSnap.data()?.providers || {} : {};
+  const providers = buildProvidersFromLegacySources(remoteProviders, localAccounts);
+
+  const hid = `hh_${uid}`;
+  await runFirestoreStep('create-household', `households/${hid}`, () =>
+    setDoc(doc(db, 'households', hid), {
+      name: 'Shared Household',
+      ownerUid: uid,
+      memberIds: [uid],
+      members: {
+        [uid]: {
+          uid,
+          email: user.email || '',
+          displayName: user.displayName || '',
+          photoURL: user.photoURL || '',
+          role: 'owner',
+          joinedAt: new Date().toISOString()
+        }
+      },
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    })
+  );
+
+  await runFirestoreStep('create-household-settings', `households/${hid}/settings/config`, () =>
+    setDoc(doc(db, 'households', hid, 'settings', 'config'), {
+      providers,
+      updatedAt: serverTimestamp()
+    })
+  );
+
+  const mergedMonths = collectLegacyMonths(personalMonths, localRecords, providers);
 
   for (const [m, rawBills] of Object.entries(mergedMonths)) {
     const normalized = normalizeMonthBills(m, rawBills, providers, {});
     const summary = computeHouseholdMonthSummary(m, normalized, [], providers);
-    await setDoc(doc(db, 'households', hid, 'months', m), {
-      month: m,
-      bills: normalized,
-      totals: summary,
-      updatedAt: serverTimestamp()
-    });
+    await runFirestoreStep('migrate-household-month', `households/${hid}/months/${m}`, () =>
+      setDoc(doc(db, 'households', hid, 'months', m), {
+        month: m,
+        bills: normalized,
+        totals: summary,
+        updatedAt: serverTimestamp()
+      })
+    );
   }
 
-  await setDoc(
-    doc(db, 'users', uid),
-    { activeHouseholdId: hid, updatedAt: serverTimestamp() },
-    { merge: true }
+  await runFirestoreStep('set-active-household', `users/${uid}`, () =>
+    setDoc(
+      doc(db, 'users', uid),
+      { activeHouseholdId: hid, updatedAt: serverTimestamp() },
+      { merge: true }
+    )
   );
 
   if (localAccounts !== null || localRecords !== null) {
@@ -1693,26 +1797,52 @@ async function backupAndBootstrapOwnerHousehold(user) {
   return hid;
 }
 
+function handleListenerError(label, path, err) {
+  const code = err?.code || 'unknown';
+  const msg = err?.message || String(err);
+  console.error(`[HisabBook][Listener] ${label} (${path})`, { code, msg, err });
+  setSyncStatus(`Sync error (${label}): ${code}`, true);
+  $('notice').textContent = `Firestore listener failed on ${path} (${code}): ${msg}`;
+}
+
 function attachHouseholdListeners(hid) {
   for (const unsub of state.householdUnsubs) unsub();
   state.householdUnsubs = [];
+  state.householdReady = false;
 
   let invUnsub = null;
+  const hhPath = `households/${hid}`;
   const hhUnsub = onSnapshot(
     doc(db, 'households', hid),
     (snap) => {
-      if (!snap.exists() || !(snap.data()?.memberIds || []).includes(state.user?.uid)) {
+      if (!snap.exists()) {
         state.household = null;
         state.householdId = '';
-        state.role = 'owner';
-        setSyncStatus('Access revoked', true);
+        state.role = 'unknown';
+        state.householdReady = false;
+        setSyncStatus('Household missing', true);
         renderAll();
         return;
       }
       const data = snap.data();
+      const resolvedRole = resolveHouseholdRole(data, state.user?.uid, state.user?.email);
+      const isMember = (data?.memberIds || []).includes(state.user?.uid) || data?.ownerUid === state.user?.uid;
+      if (!isMember || resolvedRole === 'unknown') {
+        state.household = null;
+        state.householdId = '';
+        state.role = 'unknown';
+        state.householdReady = false;
+        setSyncStatus('Access unverified', true);
+        renderAll();
+        return;
+      }
+
       state.household = data;
-      state.role = resolveHouseholdRole(data, state.user?.uid, state.user?.email);
+      state.role = resolvedRole;
+      state.householdReady = true;
+
       if (state.role === 'owner' && !invUnsub) {
+        const invPath = `households/${hid}/invitations`;
         invUnsub = onSnapshot(
           collection(db, 'households', hid, 'invitations'),
           (invSnap) => {
@@ -1721,7 +1851,7 @@ function attachHouseholdListeners(hid) {
             state.invitations = list;
             renderMembers();
           },
-          () => {}
+          (err) => console.warn(`[HisabBook][Listener] invitations (${invPath}):`, err?.code, err?.message)
         );
         state.householdUnsubs.push(invUnsub);
       } else if (state.role !== 'owner' && invUnsub) {
@@ -1732,9 +1862,15 @@ function attachHouseholdListeners(hid) {
       renderAll();
       setSyncStatus('Synced live');
     },
-    (err) => setSyncStatus(`Sync error: ${err.code || err.message}`, true)
+    (err) => {
+      state.householdReady = false;
+      state.role = 'unknown';
+      handleListenerError('household', hhPath, err);
+      renderAll();
+    }
   );
 
+  const cfgPath = `households/${hid}/settings/config`;
   const cfgUnsub = onSnapshot(
     doc(db, 'households', hid, 'settings', 'config'),
     (snap) => {
@@ -1742,9 +1878,11 @@ function attachHouseholdListeners(hid) {
         state.providers = snap.data()?.providers || structuredClone(DEFAULT_PROVIDERS);
         renderAll();
       }
-    }
+    },
+    (err) => handleListenerError('settings', cfgPath, err)
   );
 
+  const monthsPath = `households/${hid}/months`;
   const monthsUnsub = onSnapshot(
     collection(db, 'households', hid, 'months'),
     (snap) => {
@@ -1754,9 +1892,11 @@ function attachHouseholdListeners(hid) {
       });
       state.monthsByKey = next;
       renderAll();
-    }
+    },
+    (err) => handleListenerError('months', monthsPath, err)
   );
 
+  const reimbPath = `households/${hid}/reimbursements`;
   const reimbUnsub = onSnapshot(
     collection(db, 'households', hid, 'reimbursements'),
     (snap) => {
@@ -1764,9 +1904,11 @@ function attachHouseholdListeners(hid) {
       snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
       state.reimbursements = list;
       renderAll();
-    }
+    },
+    (err) => handleListenerError('reimbursements', reimbPath, err)
   );
 
+  const histPath = `households/${hid}/history`;
   const histUnsub = onSnapshot(
     query(collection(db, 'households', hid, 'history'), orderBy('recordedAt', 'desc'), limit(40)),
     (snap) => {
@@ -1774,7 +1916,8 @@ function attachHouseholdListeners(hid) {
       snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
       state.history = list;
       renderHistory();
-    }
+    },
+    (err) => handleListenerError('history', histPath, err)
   );
 
   state.householdUnsubs.push(hhUnsub, cfgUnsub, monthsUnsub, reimbUnsub, histUnsub);
@@ -1784,6 +1927,7 @@ function attachPersonalListeners(user) {
   for (const unsub of state.personalUnsubs) unsub();
   state.personalUnsubs = [];
 
+  const personalPath = `users/${user.uid}/personalExpenses`;
   const personalUnsub = onSnapshot(
     collection(db, 'users', user.uid, 'personalExpenses'),
     (snap) => {
@@ -1791,11 +1935,13 @@ function attachPersonalListeners(user) {
       snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
       state.personalExpenses = list;
       renderPersonalExpenses();
-    }
+    },
+    (err) => console.warn(`[HisabBook][Listener] personalExpenses (${personalPath}):`, err?.code, err?.message)
   );
   state.personalUnsubs.push(personalUnsub);
 
   if (user.email && user.emailVerified) {
+    const invPath = `userInvites/${user.email.toLowerCase()}/pending`;
     const emailInvUnsub = onSnapshot(
       collection(db, 'userInvites', user.email.toLowerCase(), 'pending'),
       (snap) => {
@@ -1804,7 +1950,7 @@ function attachPersonalListeners(user) {
         state.pendingInvitesForMe = list;
         renderInviteBanner();
       },
-      (err) => console.warn('Invite listener:', err?.code || err?.message)
+      (err) => console.warn(`[HisabBook][Listener] userInvites (${invPath}):`, err?.code, err?.message)
     );
     state.personalUnsubs.push(emailInvUnsub);
   }
@@ -1814,21 +1960,25 @@ async function repairOwnerHouseholdIfNeeded(user, hhDoc) {
   const uid = user.uid;
   const hid = hhDoc.id;
   const data = hhDoc.data() || {};
-  const needsOwnerUid = !data.ownerUid;
+  const needsOwnerUid = !data.ownerUid || data.ownerUid !== uid;
   const needsMemberEntry = !data.members?.[uid] || data.members[uid].role !== 'owner';
+  const needsMemberId = !Array.isArray(data.memberIds) || !data.memberIds.includes(uid);
 
-  if (needsOwnerUid || needsMemberEntry) {
+  if (needsOwnerUid || needsMemberEntry || needsMemberId) {
+    const backupPath = `users/${uid}/backups/pre_household_repair_${hid}`;
     const backupRef = doc(db, 'users', uid, 'backups', `pre_household_repair_${hid}`);
-    const existingBackup = await getDoc(backupRef);
+    const existingBackup = await runFirestoreStep('read-repair-backup', backupPath, () => getDoc(backupRef));
     if (!existingBackup.exists()) {
-      await setDoc(backupRef, {
-        createdAt: new Date().toISOString(),
-        householdId: hid,
-        householdSnapshot: stripSensitive(data)
-      });
+      await runFirestoreStep('write-repair-backup', backupPath, () =>
+        setDoc(backupRef, {
+          createdAt: new Date().toISOString(),
+          householdId: hid,
+          householdSnapshot: stripSensitive(data)
+        })
+      );
     }
 
-    await updateDoc(doc(db, 'households', hid), {
+    const repairPayload = {
       ownerUid: uid,
       [`members.${uid}`]: {
         uid,
@@ -1839,40 +1989,157 @@ async function repairOwnerHouseholdIfNeeded(user, hhDoc) {
         joinedAt: data.members?.[uid]?.joinedAt || new Date().toISOString()
       },
       updatedAt: serverTimestamp()
-    });
+    };
+    if (needsMemberId) {
+      repairPayload.memberIds = Array.isArray(data.memberIds) ? arrayUnion(uid) : [uid];
+    }
+
+    await runFirestoreStep('repair-household-owner', `households/${hid}`, () =>
+      updateDoc(doc(db, 'households', hid), repairPayload)
+    );
   }
 
+  const cfgPath = `households/${hid}/settings/config`;
   const cfgRef = doc(db, 'households', hid, 'settings', 'config');
-  const cfgSnap = await getDoc(cfgRef);
-  if (!cfgSnap.exists()) {
-    await setDoc(cfgRef, {
-      providers: structuredClone(DEFAULT_PROVIDERS),
-      updatedAt: serverTimestamp()
-    });
+  const cfgSnap = await runFirestoreStep('read-household-settings', cfgPath, () => getDoc(cfgRef));
+  const currentProviders = cfgSnap.exists() ? cfgSnap.data()?.providers || {} : {};
+  const hasAnySavedAccount = PROVIDER_ORDER.some(
+    (id) => id !== 'security' && typeof currentProviders[id]?.account === 'string' && currentProviders[id].account.trim()
+  );
+
+  const { localAccounts, localRecords } = readLegacyLocalData();
+  let effectiveProviders = buildProvidersFromLegacySources(currentProviders);
+
+  if (!cfgSnap.exists() || !hasAnySavedAccount) {
+    const [oldCfgSnap, androidAccSnap] = await Promise.all([
+      runFirestoreStep('read-legacy-settings-for-restore', `users/${uid}/settings/config`, () =>
+        getDoc(doc(db, 'users', uid, 'settings', 'config'))
+      ).catch(() => null),
+      runFirestoreStep('read-android-utility-accounts', `households/${hid}/utilityAccounts`, () =>
+        getDocs(collection(db, 'households', hid, 'utilityAccounts'))
+      ).catch(() => null)
+    ]);
+
+    const legacyProviders = oldCfgSnap?.exists?.() ? oldCfgSnap.data()?.providers || {} : {};
+    const androidAccounts = androidAccSnap ? androidAccSnap.docs.map((d) => ({ id: d.id, ...d.data() })) : [];
+    const mergedSource = { ...legacyProviders };
+    for (const id of PROVIDER_ORDER) {
+      if (currentProviders[id]?.account) {
+        mergedSource[id] = { ...legacyProviders[id], ...currentProviders[id] };
+      } else if (currentProviders[id]) {
+        mergedSource[id] = { ...currentProviders[id], ...legacyProviders[id] };
+      }
+    }
+    const restoredProviders = buildProvidersFromLegacySources(mergedSource, localAccounts, androidAccounts);
+    const restoredHasAccounts = PROVIDER_ORDER.some(
+      (id) => id !== 'security' && typeof restoredProviders[id]?.account === 'string' && restoredProviders[id].account.trim()
+    );
+
+    if (!cfgSnap.exists() || restoredHasAccounts) {
+      await runFirestoreStep('write-household-settings', cfgPath, () =>
+        setDoc(cfgRef, { providers: restoredProviders, updatedAt: serverTimestamp() }, { merge: true })
+      );
+      effectiveProviders = restoredProviders;
+    }
+  }
+
+  // Non-destructively restore legacy billing months if local records exist or household months collection is empty
+  const existingMonthsSnap = await runFirestoreStep('read-household-months-for-restore', `households/${hid}/months`, () =>
+    getDocs(collection(db, 'households', hid, 'months'))
+  );
+  const existingMonthIds = new Set(existingMonthsSnap.docs.map((d) => d.id));
+  if (existingMonthIds.size === 0 || localRecords !== null) {
+    const oldMonthsSnap = await runFirestoreStep('read-legacy-user-months-for-restore', `users/${uid}/months`, () =>
+      getDocs(collection(db, 'users', uid, 'months'))
+    ).catch(() => null);
+    const personalMonths = {};
+    if (oldMonthsSnap) {
+      oldMonthsSnap.forEach((d) => {
+        personalMonths[d.id] = d.data();
+      });
+    }
+    const legacyMonths = collectLegacyMonths(personalMonths, localRecords, effectiveProviders);
+    for (const [m, rawBills] of Object.entries(legacyMonths)) {
+      if (existingMonthIds.has(m)) continue;
+      const normalized = normalizeMonthBills(m, rawBills, effectiveProviders, {});
+      const summary = computeHouseholdMonthSummary(m, normalized, [], effectiveProviders);
+      await runFirestoreStep('restore-household-month', `households/${hid}/months/${m}`, () =>
+        setDoc(doc(db, 'households', hid, 'months', m), {
+          month: m,
+          bills: normalized,
+          totals: summary,
+          updatedAt: serverTimestamp()
+        })
+      );
+    }
+  }
+
+  if (localAccounts !== null || localRecords !== null) {
+    localStorage.removeItem('hb.accounts');
+    localStorage.removeItem('hb.records');
+    localStorage.setItem(`hb.migrated.${uid}`, new Date().toISOString());
   }
 }
 
 async function resolveUserHousehold(user) {
   const uid = user.uid;
+  const userPath = `users/${uid}`;
   const userRef = doc(db, 'users', uid);
-  const userSnap = await getDoc(userRef);
+
+  const userSnap = await runFirestoreStep('read-user-profile', userPath, () => getDoc(userRef));
   const preferredHid = userSnap.exists() ? userSnap.data()?.activeHouseholdId || '' : '';
 
-  await setDoc(
-    userRef,
-    {
-      email: user.email || '',
-      emailLower: (user.email || '').toLowerCase(),
-      displayName: user.displayName || '',
-      photoURL: user.photoURL || '',
-      lastSeenAt: serverTimestamp()
-    },
-    { merge: true }
+  await runFirestoreStep('upsert-user-profile', userPath, () =>
+    setDoc(
+      userRef,
+      {
+        email: user.email || '',
+        emailLower: (user.email || '').toLowerCase(),
+        displayName: user.displayName || '',
+        photoURL: user.photoURL || '',
+        lastSeenAt: serverTimestamp()
+      },
+      { merge: true }
+    )
   );
 
-  const hhSnap = await getDocs(query(collection(db, 'households'), where('memberIds', 'array-contains', uid)));
-  if (!hhSnap.empty) {
-    const docs = hhSnap.docs;
+  let docs = [];
+  const hhSnap = await runFirestoreStep('query-households-by-member', `households[memberIds contains ${uid}]`, () =>
+    getDocs(query(collection(db, 'households'), where('memberIds', 'array-contains', uid)))
+  );
+  docs = hhSnap.docs;
+
+  if (!docs.length) {
+    const byOwnerSnap = await runFirestoreStep('query-households-by-owner', `households[ownerUid == ${uid}]`, () =>
+      getDocs(query(collection(db, 'households'), where('ownerUid', '==', uid)))
+    ).catch((err) => {
+      if (err?.code === 'permission-denied') {
+        console.warn('[HisabBook][Firestore] Fallback ownerUid query skipped (permission-denied)');
+        return null;
+      }
+      throw err;
+    });
+    if (byOwnerSnap?.docs?.length) {
+      docs = byOwnerSnap.docs;
+    }
+  }
+
+  if (!docs.length) {
+    const detSnap = await runFirestoreStep('read-deterministic-household', `households/hh_${uid}`, () =>
+      getDoc(doc(db, 'households', `hh_${uid}`))
+    ).catch((err) => {
+      if (err?.code === 'permission-denied') {
+        console.warn('[HisabBook][Firestore] Deterministic household probe skipped (permission-denied)');
+        return null;
+      }
+      throw err;
+    });
+    if (detSnap?.exists?.()) {
+      docs = [detSnap];
+    }
+  }
+
+  if (docs.length > 0) {
     const ownerDocs = docs.filter((d) => resolveHouseholdRole(d.data(), uid, user.email) === 'owner');
     if (ownerDocs.length > 0) {
       const chosen =
@@ -1881,7 +2148,9 @@ async function resolveUserHousehold(user) {
         ownerDocs[0];
       await repairOwnerHouseholdIfNeeded(user, chosen);
       if (preferredHid !== chosen.id) {
-        await setDoc(userRef, { activeHouseholdId: chosen.id, updatedAt: serverTimestamp() }, { merge: true });
+        await runFirestoreStep('set-active-household', userPath, () =>
+          setDoc(userRef, { activeHouseholdId: chosen.id, updatedAt: serverTimestamp() }, { merge: true })
+        );
       }
       return chosen.id;
     }
@@ -1895,10 +2164,10 @@ async function resolveUserHousehold(user) {
     return docs[0].id;
   }
 
-  // If user has a pending cousin invitation, pause automatic owner household creation until they accept/decline
   if (user.email && user.emailVerified) {
-    const invSnap = await getDocs(
-      collection(db, 'userInvites', user.email.toLowerCase(), 'pending')
+    const invPath = `userInvites/${user.email.toLowerCase()}/pending`;
+    const invSnap = await runFirestoreStep('check-pending-invites', invPath, () =>
+      getDocs(collection(db, 'userInvites', user.email.toLowerCase(), 'pending'))
     );
     const hasPending = invSnap.docs.some((d) => d.data()?.status === 'pending');
     if (hasPending) {
@@ -1910,13 +2179,17 @@ async function resolveUserHousehold(user) {
 }
 
 async function initializeUserHousehold(user, attempt = 1) {
+  state.householdReady = false;
+  state.role = 'unknown';
   setSyncStatus('Connecting household…');
+  applyRoleTheme();
   try {
     const hid = await resolveUserHousehold(user);
     state.householdId = hid;
     if (hid) {
       attachHouseholdListeners(hid);
     } else {
+      state.household = null;
       setSyncStatus('Pending invitation');
       renderAll();
     }
@@ -1925,7 +2198,12 @@ async function initializeUserHousehold(user, attempt = 1) {
       await new Promise((r) => setTimeout(r, 800));
       return initializeUserHousehold(user, attempt + 1);
     }
-    setSyncStatus(`Sync error: ${err.message}`, true);
+    state.householdReady = false;
+    state.household = null;
+    state.householdId = '';
+    state.role = 'unknown';
+    const shortMsg = err?.originalMessage || err?.message || 'Missing or insufficient permissions.';
+    setSyncStatus(`Sync error: ${shortMsg}`, true);
     $('notice').textContent = `Firestore setup failed: ${err.message}. Sign out and sign back in or refresh to retry.`;
     renderAll();
   }
@@ -1945,6 +2223,24 @@ $('installBtn').onclick = async () => {
   $('installBtn').hidden = true;
 };
 
+function formatAuthError(err) {
+  if (!err) return '';
+  if (err.code === 'auth/unauthorized-domain') {
+    return `Domain not authorized in Firebase Auth. Add "${window.location.hostname}" to Firebase Authorized Domains (Origin: ${window.location.origin}).`;
+  }
+  return err.message || String(err);
+}
+
+(function showPreviewDomainHint() {
+  const hint = $('authDomainHint');
+  if (!hint) return;
+  const host = window.location.hostname;
+  if (host && host.endsWith('.run.app')) {
+    hint.textContent = `Preview hostname for Firebase Authorized Domains: ${host}`;
+    hint.hidden = false;
+  }
+})();
+
 $('signInBtn').onclick = async () => {
   $('authError').textContent = '';
   const btn = $('signInBtn');
@@ -1955,10 +2251,10 @@ $('signInBtn').onclick = async () => {
   } catch (err) {
     if (err.code === 'auth/popup-blocked' || err.code === 'auth/operation-not-supported-in-this-environment') {
       await signInWithRedirect(auth, googleProvider).catch((e) => {
-        $('authError').textContent = e.message;
+        $('authError').textContent = formatAuthError(e);
       });
     } else {
-      $('authError').textContent = err.message;
+      $('authError').textContent = formatAuthError(err);
     }
   } finally {
     btn.disabled = false;
@@ -1969,7 +2265,7 @@ $('signInBtn').onclick = async () => {
 $('signOutBtn').onclick = () => signOut(auth);
 
 getRedirectResult(auth).catch((err) => {
-  if (err?.message) $('authError').textContent = err.message;
+  if (err?.message) $('authError').textContent = formatAuthError(err);
 });
 
 onAuthStateChanged(auth, async (user) => {
@@ -1982,7 +2278,8 @@ onAuthStateChanged(auth, async (user) => {
   if (!user) {
     state.householdId = '';
     state.household = null;
-    state.role = 'owner';
+    state.role = 'unknown';
+    state.householdReady = false;
     state.providers = structuredClone(DEFAULT_PROVIDERS);
     state.monthsByKey = {};
     state.reimbursements = [];

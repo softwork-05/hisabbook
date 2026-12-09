@@ -51,12 +51,16 @@ test('Owner initializes household, checks userInvites, repairs legacy Android ho
     setDoc(doc(ownerDb, 'users', 'uid-owner'), { email: 'hyjano040@gmail.com', emailLower: 'hyjano040@gmail.com' })
   );
   await assertSucceeds(getDocs(query(collection(ownerDb, 'households'), where('memberIds', 'array-contains', 'uid-owner'))));
+  await assertSucceeds(getDocs(query(collection(ownerDb, 'households'), where('ownerUid', '==', 'uid-owner'))));
+  await assertSucceeds(getDoc(doc(ownerDb, 'households', 'hh_uid-owner')));
   await assertSucceeds(getDocs(collection(ownerDb, 'userInvites', 'hyjano040@gmail.com', 'pending')));
 
-  // 3. Owner backs up legacy data and creates household + settings + month
+  // 3. Owner reads/writes backup and creates household + settings + month + history
+  await assertSucceeds(getDoc(doc(ownerDb, 'users', 'uid-owner', 'backups', 'pre_household_v1')));
   await assertSucceeds(
     setDoc(doc(ownerDb, 'users', 'uid-owner', 'backups', 'pre_household_v1'), { createdAt: '2026-12-09' })
   );
+  await assertSucceeds(getDoc(doc(ownerDb, 'users', 'uid-owner', 'backups', 'pre_household_v1')));
   await assertSucceeds(
     setDoc(doc(ownerDb, 'households', 'hh_uid-owner'), {
       name: 'Shared Household',
@@ -79,6 +83,7 @@ test('Owner initializes household, checks userInvites, repairs legacy Android ho
       bills: { iesco: { amount: 3621, ownerShare: 100, cousinShare: 0 } }
     })
   );
+  await assertSucceeds(getDocs(collection(ownerDb, 'households', 'hh_uid-owner', 'history')));
 
   // 4. Forbidden secret keys & invalid share sums (!= 100) must fail
   await assertFails(
