@@ -8,8 +8,8 @@ export const FIREBASE_CONFIG = {
   measurementId: 'G-7J6CSWJ9JZ'
 };
 
-// Configured automatically after Cloudflare Worker deployment.
-export const WORKER_ORIGIN = '';
+// Deployed Cloudflare Worker origin for cross-origin API calls from GitHub Pages.
+export const WORKER_ORIGIN = 'https://hisabbook.hyjano040.workers.dev';
 
 export function resolveApiBase() {
   const host = typeof location !== 'undefined' ? location.hostname : '';

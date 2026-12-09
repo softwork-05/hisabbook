@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { WORKER_ORIGIN, resolveApiBase } from './public/firebase-config.js';
 import {
   DEFAULT_PROVIDERS,
   maskAccount,
@@ -841,4 +842,17 @@ test('firestore.rules enforces household membership, non-escalation, 100% splits
   assert.ok(rules.includes("match /personalExpenses/{expenseId}"));
   assert.ok(rules.includes("!('password' in obj)"));
   assert.ok(rules.includes("!('sessionToken' in obj)"));
+});
+
+test('firebase-config routes GitHub Pages origin to live Cloudflare Worker', () => {
+  assert.equal(WORKER_ORIGIN, 'https://hisabbook.hyjano040.workers.dev');
+  const prev = globalThis.location;
+  try {
+    globalThis.location = { hostname: 'softwork-05.github.io' };
+    assert.equal(resolveApiBase(), 'https://hisabbook.hyjano040.workers.dev');
+    globalThis.location = { hostname: '127.0.0.1' };
+    assert.equal(resolveApiBase(), '');
+  } finally {
+    globalThis.location = prev;
+  }
 });
