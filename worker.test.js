@@ -1,0 +1,715 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import worker, {
+  createWorker,
+  parseAmount,
+  parseDateToISO,
+  parseBillingMonth,
+  redactStructure,
+  parseIescoBillHtml,
+  parseIescoBillText,
+  parseSngplBillHtml,
+  inspectSanitizedIescoHtml
+} from './worker.js';
+
+const { publicKey: TEST_PUB, privateKey: TEST_PRIV } = await crypto.subtle.generateKey(
+  {
+    name: 'RSASSA-PKCS1-v1_5',
+    modulusLength: 2048,
+    publicExponent: new Uint8Array([1, 0, 1]),
+    hash: 'SHA-256'
+  },
+  true,
+  ['sign', 'verify']
+);
+const TEST_JWK = {
+  ...(await crypto.subtle.exportKey('jwk', TEST_PUB)),
+  kid: 'test-key-1',
+  alg: 'RS256',
+  use: 'sig'
+};
+
+function toB64Url(input) {
+  const bytes = typeof input === 'string' ? new TextEncoder().encode(input) : new Uint8Array(input);
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function signTestJwt({
+  aud = 'hisab-book-33f62',
+  iss = 'https://securetoken.google.com/hisab-book-33f62',
+  sub = 'user-uid-1',
+  expOffsetSec = 3600,
+  nowMs = Date.now()
+} = {}) {
+  const nowSec = Math.floor(nowMs / 1000);
+  const header = toB64Url(JSON.stringify({ alg: 'RS256', kid: 'test-key-1', typ: 'JWT' }));
+  const payload = toB64Url(
+    JSON.stringify({
+      aud,
+      iss,
+      sub,
+      iat: nowSec - 10,
+      auth_time: nowSec - 10,
+      exp: nowSec + expOffsetSec,
+      email: 'test@example.com'
+    })
+  );
+  const sig = await crypto.subtle.sign(
+    'RSASSA-PKCS1-v1_5',
+    TEST_PRIV,
+    new TextEncoder().encode(`${header}.${payload}`)
+  );
+  return `${header}.${payload}.${toB64Url(sig)}`;
+}
+
+const VALID_TOKEN = await signTestJwt();
+
+function withJwkMock(mockFetch) {
+  return async (url, init) => {
+    if (String(url).includes('securetoken@system.gserviceaccount.com')) {
+      return Response.json(
+        { keys: [TEST_JWK] },
+        { headers: { 'cache-control': 'public, max-age=3600' } }
+      );
+    }
+    return mockFetch(url, init);
+  };
+}
+
+function authedPost(bodyObj, token = VALID_TOKEN, extraHeaders = {}) {
+  return new Request('https://example.com/api/fetch', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+      ...extraHeaders
+    },
+    body: typeof bodyObj === 'string' ? bodyObj : JSON.stringify(bodyObj)
+  });
+}
+
+test('helpers parse utility amounts, dates, and billing months', () => {
+  assert.equal(parseAmount('1,250.50'), 1250.5);
+  assert.equal(parseAmount('Rs. 850/-'), 850);
+  assert.equal(parseAmount(''), null);
+  assert.deepEqual(redactStructure({ userid: 'secret123', payableamount: null }), {
+    userid: 'string(9)',
+    payableamount: 'null'
+  });
+
+  assert.equal(parseDateToISO('15-12-2026'), '2026-12-15');
+  assert.equal(parseDateToISO('15/12/2026'), '2026-12-15');
+  assert.equal(parseDateToISO('15-Dec-2026'), '2026-12-15');
+
+  assert.equal(parseBillingMonth('2026-12'), '2026-12');
+  assert.equal(parseBillingMonth('Dec-2026'), '2026-12');
+  assert.equal(parseBillingMonth('NOV-DEC 2026'), '2026-12');
+  assert.equal(parseBillingMonth('12/2026'), '2026-12');
+  assert.equal(parseBillingMonth('15-Dec-2026'), '2026-12');
+});
+
+test('iesco and sngpl return needsCaptcha challenge when no captcha submitted', async () => {
+  const wMock = createWorker({
+    fetch: withJwkMock(async (url) => {
+      if (url === 'https://bill.pitc.com.pk/iescobill') {
+        return new Response(
+          '<input name="__VIEWSTATE" value="vs1"><input name="__RequestVerificationToken" value="rv1"><img id="captchaImage" src="/CaptchaImageHandler.ashx?t=123">',
+          { status: 200, headers: { 'set-cookie': 'ASP.NET_SessionId=sid1; path=/' } }
+        );
+      }
+      if (url.includes('CaptchaImageHandler.ashx')) {
+        return new Response(new Uint8Array([137, 80, 78, 71]), {
+          status: 200,
+          headers: { 'content-type': 'image/png' }
+        });
+      }
+      if (url.includes('login.jsp?mdids=85')) {
+        return new Response('<form action="viewbill"></form>', {
+          status: 200,
+          headers: { 'set-cookie': 'JSESSIONID=jsid1; path=/' }
+        });
+      }
+      if (url.includes('captcha-image.jpg')) {
+        return new Response(new Uint8Array([255, 216, 255]), {
+          status: 200,
+          headers: { 'content-type': 'image/jpeg' }
+        });
+      }
+      throw new Error('Unexpected URL ' + url);
+    })
+  });
+
+  for (const provider of ['iesco', 'sngpl']) {
+    const res = await wMock.fetch(
+      authedPost({ provider, account: '12345678901', month: '2026-12' }),
+      {}
+    );
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, false);
+    assert.equal(body.needsCaptcha, true);
+    assert.ok(body.sessionToken);
+    assert.ok(body.captchaDataUrl.startsWith('data:image/'));
+  }
+});
+
+test('iesco and sngpl bill HTML parsers handle columnar tables and exclude arrears', () => {
+  const iescoColumnar = `
+    <table>
+      <tr><td>BILL MONTH</td><td>READING DATE</td><td>ISSUE DATE</td><td>DUE DATE</td></tr>
+      <tr><td>DEC 26</td><td>02 DEC 26</td><td>04 DEC 26</td><td>22 DEC 26</td></tr>
+    </table>
+    <table>
+      <tr><td>CURRENT BILL</td><td>8,450</td></tr>
+      <tr><td>ARREARS</td><td>2,000</td></tr>
+      <tr><td>PAYABLE WITHIN DUE DATE</td><td>10,450</td></tr>
+    </table>
+  `;
+  assert.deepEqual(parseIescoBillHtml(iescoColumnar), {
+    amount: 8450,
+    due: '2026-12-22',
+    billMonth: '2026-12'
+  });
+
+  const iescoNestedRowspan = `
+    <table>
+      <tr>
+        <td colspan="2">
+          <table>
+            <tr><th>BILL MONTH</th><th>READING DATE</th><th>ISSUE DATE</th><th>DUE DATE</th></tr>
+            <tr><td>DEC 26</td><td>02 DEC 26</td><td>04 DEC 26</td><td>22 DEC 26</td></tr>
+          </table>
+        </td>
+      </tr>
+      <tr>
+        <td rowspan="2">BANK STAMP</td>
+        <td>
+          <table>
+            <tr><td>PAYABLE WITHIN DUE DATE</td><td>PAYABLE AFTER DUE DATE</td></tr>
+            <tr><td>6,300</td><td>6,800</td></tr>
+          </table>
+        </td>
+      </tr>
+      <tr><td>ARREARS</td><td>1,200</td></tr>
+    </table>
+  `;
+  assert.deepEqual(parseIescoBillHtml(iescoNestedRowspan), {
+    amount: 5100,
+    due: '2026-12-22',
+    billMonth: '2026-12'
+  });
+
+  const sngplColumnar = `
+    <table>
+      <tr><th>BILLING MONTH</th><th>DUE DATE</th></tr>
+      <tr><td>Dec-2026</td><td>24-12-2026</td></tr>
+    </table>
+    <table>
+      <tr><td>CURRENT GAS CHARGES</td><td>3,120</td></tr>
+      <tr><td>ARREARS</td><td>500</td></tr>
+      <tr><td>PAYABLE WITHIN DUE DATE</td><td>3,620</td></tr>
+    </table>
+  `;
+  assert.deepEqual(parseSngplBillHtml(sngplColumnar), {
+    amount: 3120,
+    due: '2026-12-24',
+    billMonth: '2026-12'
+  });
+});
+
+test('iesco verify follows 302 redirect with cookies and parses redirected bill page', async () => {
+  const wIesco = createWorker({
+    fetch: withJwkMock(async (url, init) => {
+      if (url === 'https://bill.pitc.com.pk/iescobill' && (!init?.method || init.method === 'GET')) {
+        return new Response(
+          '<input name="__VIEWSTATE" value="vs1"><input name="__RequestVerificationToken" value="rv1"><img id="captchaImage" src="/CaptchaImageHandler.ashx?t=1">',
+          { status: 200, headers: { 'set-cookie': 'ASP.NET_SessionId=sid99; path=/' } }
+        );
+      }
+      if (url.includes('CaptchaImageHandler.ashx')) {
+        return new Response(new Uint8Array([137, 80, 78, 71]), {
+          status: 200,
+          headers: { 'content-type': 'image/png' }
+        });
+      }
+      if (url === 'https://bill.pitc.com.pk/iescobill' && init?.method === 'POST') {
+        return new Response('', {
+          status: 302,
+          headers: { location: '/iescobill/general?refno=11111111111111' }
+        });
+      }
+      if (url === 'https://bill.pitc.com.pk/iescobill/general?refno=11111111111111') {
+        assert.ok(init.headers.Cookie.includes('ASP.NET_SessionId=sid99'));
+        return new Response(
+          '<table><tr><td>BILL MONTH</td><td>DUE DATE</td></tr><tr><td>DEC 26</td><td>18 DEC 26</td></tr><tr><td>CURRENT BILL</td><td>4,200</td></tr></table>',
+          { status: 200 }
+        );
+      }
+      throw new Error('Unexpected URL ' + url);
+    })
+  });
+
+  const initRes = await wIesco.fetch(
+    authedPost({ provider: 'iesco', account: '11111111111111', month: '2026-12' }),
+    {}
+  );
+  const initBody = await initRes.json();
+  const verifyRes = await wIesco.fetch(
+    authedPost({
+      provider: 'iesco',
+      account: '11111111111111',
+      month: '2026-12',
+      sessionToken: initBody.sessionToken,
+      captcha: 'ABC123'
+    }),
+    {}
+  );
+  assert.equal(verifyRes.status, 200);
+  const verifyBody = await verifyRes.json();
+  assert.equal(verifyBody.ok, true);
+  assert.equal(verifyBody.amount, 4200);
+  assert.equal(verifyBody.due, '2026-12-18');
+  assert.equal(verifyBody.month, '2026-12');
+});
+
+test('inspectSanitizedIescoHtml never exposes account holder names or tax table amounts', () => {
+  const html = `
+    <table>
+      <tr><td>On account of income tax has been collected from:</td><td>SAMPLE HOLDER</td></tr>
+      <tr><td>01-JUL-23</td><td>32,936</td></tr>
+    </table>
+    <script src="/js/bill-loader.js"></script>
+    <script>fetch('/api/getBill?ref=11111111111111').then(r => r.json());</script>
+  `;
+  const diag = inspectSanitizedIescoHtml(html, 'https://bill.pitc.com.pk/iescobill/general');
+  assert.ok(!diag.includes('SAMPLE HOLDER'));
+  assert.ok(!diag.includes('32,936'));
+  assert.ok(!diag.includes('11111111111111'));
+  assert.ok(diag.includes('/js/bill-loader.js'));
+  assert.ok(diag.includes('/api/getBill?ref=<REF>'));
+});
+
+test('parseIescoBillText extracts current bill excluding arrears from rendered innerText', () => {
+  const renderedText = `
+    ELECTRICITY CONSUMER BILL
+    BILL MONTH\tDUE DATE
+    DEC 26\t22 DEC 26
+    BILL CHARGES BREAKDOWN (RS.)
+    Current Bill\t4,850
+    Arrears\t1,200
+    Grand Total\t6,050
+    PAYABLE WITHIN DUE DATE\t6,050
+  `;
+  assert.deepEqual(parseIescoBillText(renderedText), {
+    amount: 4850,
+    due: '2026-12-22',
+    billMonth: '2026-12'
+  });
+
+  // Exact sanitized regression fixture observed on live /iescobill/general
+  const liveObservedDomText = `
+    Loading your bill
+    ELECTRICITY CONSUMER BILL
+    BILL CHARGES BREAKDOWN (RS.)
+    Current Bill
+    3154
+    .
+    موجودہ بل
+    Arrears
+    0
+    بقایاجات
+    Grand Total
+    کل واجبات
+    3621
+    BILL MONTH
+    مہینہ بل
+    NOV 26
+    DUE DATE
+    مقررہ تاریخ
+    04 DEC 26
+    PAYABLE WITHIN DUE DATE
+    واجب الادا مقررہ تاریخ تک
+    3,621
+    CERTIFICATE OF COLLECTION OF TAX
+    01-JUL-23\t32,936
+    TOTAL\t43,074
+  `;
+  assert.deepEqual(parseIescoBillText(liveObservedDomText), {
+    amount: 3621,
+    due: '2026-12-04',
+    billMonth: '2026-11'
+  });
+});
+
+test('sngpl incorrect captcha triggers retry challenge and merges citrix_ns_id cookie from image', async () => {
+  let attempt = 0;
+  let lastVerifyCookie = '';
+  const wSngpl = createWorker({
+    fetch: withJwkMock(async (url, init) => {
+      if (url.includes('login.jsp?mdids=85')) {
+        return new Response('<form></form>', {
+          status: 200,
+          headers: { 'set-cookie': 'JSESSIONID=js1; path=/' }
+        });
+      }
+      if (url.includes('captcha-image.jpg')) {
+        return new Response(new Uint8Array([255, 216, 255]), {
+          status: 200,
+          headers: {
+            'content-type': 'image/jpeg',
+            'set-cookie': 'citrix_ns_id=cns123; Path=/'
+          }
+        });
+      }
+      if (url.endsWith('/viewbill')) {
+        lastVerifyCookie = init.headers.Cookie;
+        attempt++;
+        if (attempt === 1) return new Response('Invalid Captcha', { status: 200 });
+        return new Response(
+          '<div>BILLING MONTH: DEC 2026</div><div>DUE DATE: 24-Dec-2026</div><div>CURRENT BILL: 2,400</div>',
+          { status: 200 }
+        );
+      }
+      throw new Error('Unexpected URL ' + url);
+    })
+  });
+
+  const initRes = await wSngpl.fetch(
+    authedPost({ provider: 'sngpl', account: '12345678901', month: '2026-12' }),
+    {}
+  );
+  const initBody = await initRes.json();
+  assert.equal(initBody.needsCaptcha, true);
+
+  const badRes = await wSngpl.fetch(
+    authedPost({
+      provider: 'sngpl',
+      account: '12345678901',
+      month: '2026-12',
+      sessionToken: initBody.sessionToken,
+      captcha: 'WRONG1'
+    }),
+    {}
+  );
+  const badBody = await badRes.json();
+  assert.equal(badBody.needsCaptcha, true);
+  assert.equal(badBody.retry, true);
+  assert.ok(lastVerifyCookie.includes('citrix_ns_id=cns123'));
+
+  const okRes = await wSngpl.fetch(
+    authedPost({
+      provider: 'sngpl',
+      account: '12345678901',
+      month: '2026-12',
+      sessionToken: badBody.sessionToken,
+      captcha: 'RIGHT1'
+    }),
+    {}
+  );
+  assert.equal(okRes.status, 200);
+  const okBody = await okRes.json();
+  assert.equal(okBody.ok, true);
+  assert.equal(okBody.amount, 2400);
+  assert.equal(okBody.due, '2026-12-24');
+});
+
+test('invalid provider, missing auth, wrong claims, and CORS restrictions enforced', async () => {
+  const unauthed = await worker.fetch(
+    new Request('https://example.com/api/fetch', { method: 'POST', body: '{}' }),
+    {}
+  );
+  assert.equal(unauthed.status, 401);
+
+  const getRes = await worker.fetch(new Request('https://example.com/api/fetch'), {});
+  assert.equal(getRes.status, 405);
+
+  const wAuth = createWorker({ fetch: withJwkMock(async () => new Response('')) });
+
+  const invalidPayload = await wAuth.fetch(authedPost({}), {});
+  assert.equal(invalidPayload.status, 400);
+
+  const expiredJwt = await signTestJwt({ expOffsetSec: -60 });
+  const expRes = await wAuth.fetch(authedPost({ provider: 'rwasa', account: 'A1', month: '2026-12' }, expiredJwt), {});
+  assert.equal(expRes.status, 401);
+
+  const wrongAudJwt = await signTestJwt({ aud: 'other-project' });
+  const audRes = await wAuth.fetch(authedPost({ provider: 'rwasa', account: 'A1', month: '2026-12' }, wrongAudJwt), {});
+  assert.equal(audRes.status, 401);
+
+  const preflight = await wAuth.fetch(
+    new Request('https://example.com/api/fetch', {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://softwork-05.github.io' }
+    }),
+    {}
+  );
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('Access-Control-Allow-Origin'), 'https://softwork-05.github.io');
+
+  const blockedCors = await wAuth.fetch(
+    new Request('https://example.com/api/fetch', {
+      method: 'POST',
+      headers: { Origin: 'https://evil.example', Authorization: `Bearer ${VALID_TOKEN}` },
+      body: '{}'
+    }),
+    {}
+  );
+  assert.equal(blockedCors.status, 403);
+  assert.equal(blockedCors.headers.get('Access-Control-Allow-Origin'), null);
+
+  const health = await wAuth.fetch(
+    new Request('https://example.com/api/health', {
+      headers: { Origin: 'https://softwork-05.github.io' }
+    }),
+    {}
+  );
+  assert.equal(health.status, 200);
+  const hBody = await health.json();
+  assert.equal(hBody.ok, true);
+  assert.equal(hBody.projectId, 'hisab-book-33f62');
+});
+
+test('rwasa parser extracts currentAmount, billing month, and ISO due date', async () => {
+  let calledUrl = '';
+  const w = createWorker({
+    fetch: withJwkMock(async (url) => {
+      calledUrl = url;
+      return Response.json({
+        success: true,
+        bill: {
+          cCode: 'A123456789',
+          sessionCode: 'Dec-2026',
+          issueDate: '01-12-2026',
+          dueDate: '20-Dec-2026',
+          currentAmount: '1,686',
+          totalBill: '3,186',
+          arrears: '1,500'
+        }
+      });
+    })
+  });
+
+  const res = await w.fetch(
+    authedPost({ provider: 'rwasa', account: 'a123456789', month: '2026-12' }),
+    {}
+  );
+
+  assert.equal(calledUrl, 'https://wasarwp.gop.pk/api/search_bill.php?consumer_no=A123456789');
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.deepEqual(body, {
+    ok: true,
+    provider: 'rwasa',
+    month: '2026-12',
+    invoiceMonth: '2026-12',
+    amount: 1686,
+    due: '2026-12-20',
+    source: 'WASA Rawalpindi (wasarwp.gop.pk)'
+  });
+});
+
+test('rwasa rejects mismatched billing month and 404 not found', async () => {
+  const wMismatch = createWorker({
+    fetch: withJwkMock(async () =>
+      Response.json({
+        success: true,
+        bill: { sessionCode: 'Nov-2026', dueDate: '2026-11-20', currentAmount: '900' }
+      })
+    )
+  });
+  const r1 = await wMismatch.fetch(
+    authedPost({ provider: 'rwasa', account: 'A123456789', month: '2026-12' }),
+    {}
+  );
+  assert.equal(r1.status, 409);
+
+  const wNotFound = createWorker({
+    fetch: withJwkMock(async () => Response.json({ success: false, message: 'Bill not found' }, { status: 404 }))
+  });
+  const r2 = await wNotFound.fetch(
+    authedPost({ provider: 'rwasa', account: 'A000000000', month: '2026-12' }),
+    {}
+  );
+  assert.equal(r2.status, 404);
+});
+
+test('allowLatest permits previous-month IESCO/SNGPL/Nayatel invoices on December dashboard while preserving invoiceMonth', async () => {
+  const wCross = createWorker({
+    now: () => new Date('2026-12-09T09:00:00Z'),
+    fetch: withJwkMock(async (url, init) => {
+      if (url === 'https://bill.pitc.com.pk/iescobill' && (!init?.method || init.method === 'GET')) {
+        return new Response(
+          '<input name="__VIEWSTATE" value="v1"><input name="__RequestVerificationToken" value="t1"><img id="captchaImage" src="/c.png">',
+          { status: 200, headers: { 'set-cookie': 'ASP.NET_SessionId=sid; path=/' } }
+        );
+      }
+      if (url.endsWith('/c.png')) {
+        return new Response(new Uint8Array([137, 80, 78, 71]), { status: 200, headers: { 'content-type': 'image/png' } });
+      }
+      if (url === 'https://bill.pitc.com.pk/iescobill' && init?.method === 'POST') {
+        return new Response(
+          '<table><tr><td>BILL MONTH</td><td>DUE DATE</td></tr><tr><td>NOV 26</td><td>04 DEC 26</td></tr><tr><td>CURRENT BILL</td><td>3,621</td></tr></table>',
+          { status: 200 }
+        );
+      }
+      if (url.includes('login.jsp?mdids=85')) {
+        return new Response('<form></form>', { status: 200, headers: { 'set-cookie': 'JSESSIONID=j1; path=/' } });
+      }
+      if (url.includes('captcha-image.jpg')) {
+        return new Response(new Uint8Array([255, 216, 255]), { status: 200, headers: { 'content-type': 'image/jpeg' } });
+      }
+      if (url.endsWith('/viewbill')) {
+        return new Response(
+          '<div>BILLING MONTH: NOV 2026</div><div>DUE DATE: 10-Dec-2026</div><div>CURRENT BILL: 2,100</div>',
+          { status: 200 }
+        );
+      }
+      if (url.includes('search_bill.php')) {
+        return Response.json({
+          success: true,
+          bill: { sessionCode: 'Dec-2026', dueDate: '16-Dec-2026', currentAmount: '1,686' }
+        });
+      }
+      throw new Error('Unexpected URL ' + url);
+    })
+  });
+
+  const tokenDec9 = await signTestJwt({ nowMs: Date.parse('2026-12-09T09:00:00Z') });
+  const iescoInit = await (await wCross.fetch(authedPost({ provider: 'iesco', account: '11111111111111', month: '2026-12', allowLatest: true }, tokenDec9), {})).json();
+  const iescoOk = await (await wCross.fetch(authedPost({ provider: 'iesco', account: '11111111111111', month: '2026-12', allowLatest: true, sessionToken: iescoInit.sessionToken, captcha: 'X1' }, tokenDec9), {})).json();
+  assert.equal(iescoOk.ok, true);
+  assert.equal(iescoOk.month, '2026-12');
+  assert.equal(iescoOk.invoiceMonth, '2026-11');
+  assert.equal(iescoOk.amount, 3621);
+
+  const sngplInit = await (await wCross.fetch(authedPost({ provider: 'sngpl', account: '10000000001', month: '2026-12', allowLatest: true }, tokenDec9), {})).json();
+  const sngplOk = await (await wCross.fetch(authedPost({ provider: 'sngpl', account: '10000000001', month: '2026-12', allowLatest: true, sessionToken: sngplInit.sessionToken, captcha: 'Y1' }, tokenDec9), {})).json();
+  assert.equal(sngplOk.ok, true);
+  assert.equal(sngplOk.month, '2026-12');
+  assert.equal(sngplOk.invoiceMonth, '2026-11');
+  assert.equal(sngplOk.amount, 2100);
+
+  const rwasaOk = await (await wCross.fetch(authedPost({ provider: 'rwasa', account: 'A123', month: '2026-12', allowLatest: true }, tokenDec9), {})).json();
+  assert.equal(rwasaOk.ok, true);
+  assert.equal(rwasaOk.month, '2026-12');
+  assert.equal(rwasaOk.invoiceMonth, '2026-12');
+  assert.equal(rwasaOk.amount, 1686);
+});
+
+test('nayatel public lookup refuses zero/paid balance and outstanding balance without portal password', async () => {
+  const tokenDec8 = await signTestJwt({ nowMs: Date.parse('2026-12-08T09:00:00Z') });
+  const wPaid = createWorker({
+    now: () => new Date('2026-12-08T09:00:00Z'),
+    fetch: withJwkMock(async () =>
+      Response.json({
+        responsetype: 'success',
+        data: { userid: 'u1', ntlno: '1', lastinvoiceno: 'INV-99', payableamount: 0 }
+      })
+    )
+  });
+  const rPaid = await wPaid.fetch(
+    authedPost({ provider: 'nayatel', account: 'u1', ntlno: '1', month: '2026-12' }, tokenDec8),
+    {}
+  );
+  assert.equal(rPaid.status, 422);
+  const bPaid = await rPaid.json();
+  assert.equal(bPaid.ok, false);
+  assert.equal(bPaid.paymentStatus, 'Paid');
+
+  const wOutstanding = createWorker({
+    now: () => new Date('2026-12-08T09:00:00Z'),
+    fetch: withJwkMock(async () =>
+      Response.json({
+        responsetype: 'success',
+        data: { userid: 'u1', ntlno: '1', lastinvoiceno: 'INV-99', payableamount: '6,500' }
+      })
+    )
+  });
+  const rOut = await wOutstanding.fetch(
+    authedPost({ provider: 'nayatel', account: 'u1', ntlno: '1', month: '2026-12' }, tokenDec8),
+    {}
+  );
+  assert.equal(rOut.status, 422);
+  assert.equal((await rOut.json()).ok, false);
+});
+
+test('nayatel portal billHistory retrieves original monthly invoice even when paid', async () => {
+  const wPortal = createWorker({
+    fetch: withJwkMock(async (url, init) => {
+      if (url.endsWith('/login.php')) {
+        assert.equal(init.body.get('username'), 'myuser');
+        assert.equal(init.body.get('password'), 'secret-pass');
+        return Response.json({
+          responsetype: 'success',
+          data: { Token: 'tok-123', Userid: 'myuser' }
+        });
+      }
+      if (url.endsWith('/billHistory.php')) {
+        assert.equal(init.body.get('fromdate'), '01-12-2026');
+        assert.equal(init.body.get('todate'), '31-12-2026');
+        return Response.json({
+          responsetype: 'success',
+          data: {
+            detail: [
+              {
+                INVOICETYPE: 'Payment',
+                INVOICENO: '',
+                RECIEPTNO: 'RCPT-1',
+                ISSUEDATE: '05-12-2026',
+                INVOICEAMOUNT: '0',
+                PAYMENT: '5,450'
+              },
+              {
+                INVOICETYPE: 'Monthly',
+                INVOICENO: 'INV-202612',
+                RECIEPTNO: '',
+                ISSUEDATE: '01-12-2026',
+                INVOICEAMOUNT: '5,450',
+                PAYMENT: '5,450'
+              }
+            ]
+          }
+        });
+      }
+      if (url.endsWith('/billingDetailsAPI.php')) {
+        return Response.json({
+          responsetype: 'success',
+          data: {
+            billing: {
+              invoiceNo: 'INV-202612',
+              dueDate: '15-12-2026',
+              payment: { status: 'Paid' }
+            }
+          }
+        });
+      }
+      throw new Error('Unexpected URL ' + url);
+    })
+  });
+
+  const res = await wPortal.fetch(
+    authedPost({
+      provider: 'nayatel',
+      account: 'myuser',
+      password: 'secret-pass',
+      month: '2026-12'
+    }),
+    {}
+  );
+
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.deepEqual(body, {
+    ok: true,
+    provider: 'nayatel',
+    month: '2026-12',
+    invoiceMonth: '2026-12',
+    amount: 5450,
+    due: '2026-12-15',
+    paymentStatus: 'Paid',
+    invoiceNo: 'INV-202612',
+    source: 'Nayatel Customer Portal (billHistory.php)'
+  });
+});

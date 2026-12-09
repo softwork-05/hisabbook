@@ -1,0 +1,20 @@
+export const FIREBASE_CONFIG = {
+  projectId: 'hisab-book-33f62',
+  appId: '1:399875021213:web:a40feb77d849c8424cf774',
+  storageBucket: 'hisab-book-33f62.firebasestorage.app',
+  apiKey: 'AIzaSyAo1JEQ-s0fB5-OKFZc4PNY9ZHhBNtrRPM',
+  authDomain: 'hisab-book-33f62.firebaseapp.com',
+  messagingSenderId: '399875021213',
+  measurementId: 'G-7J6CSWJ9JZ'
+};
+
+// Configured automatically after Cloudflare Worker deployment.
+export const WORKER_ORIGIN = '';
+
+export function resolveApiBase() {
+  const host = typeof location !== 'undefined' ? location.hostname : '';
+  if (!host || host === '127.0.0.1' || host === 'localhost' || host.endsWith('.workers.dev')) {
+    return '';
+  }
+  return WORKER_ORIGIN.replace(/\/+$/, '');
+}

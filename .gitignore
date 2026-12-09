@@ -1,0 +1,10 @@
+node_modules/
+.wrangler/
+.firebase/
+firebase-debug.log
+firestore-debug.log
+.dev.vars
+.env
+.env.*
+secrets/
+*.local

@@ -1,0 +1,61 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isOwner(userId) {
+      return request.auth != null && request.auth.uid == userId;
+    }
+
+    function hasNoForbiddenKeys(obj) {
+      return !('password' in obj)
+        && !('sessionToken' in obj)
+        && !('captcha' in obj)
+        && !('captchaDataUrl' in obj)
+        && !('portalSession' in obj);
+    }
+
+    function safeProviderMap(mapObj) {
+      return mapObj is map
+        && (!('iesco' in mapObj) || (mapObj.iesco is map && hasNoForbiddenKeys(mapObj.iesco)))
+        && (!('sngpl' in mapObj) || (mapObj.sngpl is map && hasNoForbiddenKeys(mapObj.sngpl)))
+        && (!('nayatel' in mapObj) || (mapObj.nayatel is map && hasNoForbiddenKeys(mapObj.nayatel)))
+        && (!('rwasa' in mapObj) || (mapObj.rwasa is map && hasNoForbiddenKeys(mapObj.rwasa)))
+        && (!('security' in mapObj) || (mapObj.security is map && hasNoForbiddenKeys(mapObj.security)));
+    }
+
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create, update: if isOwner(userId)
+        && hasNoForbiddenKeys(request.resource.data);
+      allow delete: if isOwner(userId);
+
+      match /settings/config {
+        allow read: if isOwner(userId);
+        allow create, update: if isOwner(userId)
+          && hasNoForbiddenKeys(request.resource.data)
+          && (!('providers' in request.resource.data) || safeProviderMap(request.resource.data.providers));
+        allow delete: if isOwner(userId);
+      }
+
+      match /months/{monthId} {
+        allow read: if isOwner(userId);
+        allow create, update: if isOwner(userId)
+          && monthId.matches('^[0-9]{4}-(0[1-9]|1[0-2])$')
+          && hasNoForbiddenKeys(request.resource.data)
+          && (!('bills' in request.resource.data) || safeProviderMap(request.resource.data.bills));
+        allow delete: if isOwner(userId);
+      }
+
+      match /history/{entryId} {
+        allow read: if isOwner(userId);
+        allow create, update: if isOwner(userId)
+          && hasNoForbiddenKeys(request.resource.data);
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
