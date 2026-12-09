@@ -18,37 +18,63 @@ import {
   doc,
   collection,
   getDoc,
+  getDocs,
   setDoc,
+  updateDoc,
+  deleteDoc,
   addDoc,
   query,
+  where,
   orderBy,
   limit,
   onSnapshot,
+  arrayUnion,
+  arrayRemove,
+  deleteField,
   serverTimestamp
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
 import { FIREBASE_CONFIG, resolveApiBase } from './firebase-config.js';
+import {
+  PROVIDER_ORDER,
+  DEFAULT_PROVIDERS,
+  roundPkr,
+  stripSensitive,
+  maskAccount,
+  validateSharePair,
+  getOrderedProviders,
+  buildFingerprint,
+  findDuplicateMonth,
+  normalizeMonthBills,
+  computeHouseholdMonthSummary,
+  validateNewReimbursement
+} from './ledger-logic.js';
 
 const $ = (id) => document.getElementById(id);
 const money = (n) => Number(n || 0).toLocaleString('en-PK', { maximumFractionDigits: 2 });
 
-const PROVIDER_ORDER = ['iesco', 'sngpl', 'nayatel', 'rwasa', 'security'];
-const DEFAULT_PROVIDERS = {
-  iesco: { id: 'iesco', name: 'IESCO Electricity', share: 100, account: '' },
-  sngpl: { id: 'sngpl', name: 'SNGPL Gas', share: 40, account: '' },
-  nayatel: { id: 'nayatel', name: 'Nayatel Internet', share: 50, account: '', ntlno: '' },
-  rwasa: { id: 'rwasa', name: 'RWASA Water', share: 50, account: '' },
-  security: { id: 'security', name: 'Security Fund', share: 50, fixed: 500 }
+const PROVIDER_ICONS = {
+  iesco: '⚡',
+  sngpl: '🔥',
+  nayatel: '🌐',
+  rwasa: '💧',
+  security: '🛡️'
 };
 
-const FORBIDDEN_KEYS = new Set(['password', 'sessionToken', 'captcha', 'captchaDataUrl', 'portalSession']);
 const runtimeSecrets = { nayatelPassword: '' };
+let deferredInstallPrompt = null;
 
 function currentCalendarMonth() {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
+function todayIso() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 $('month').value = currentCalendarMonth();
+$('pMonth').value = currentCalendarMonth();
 
 const app = initializeApp(FIREBASE_CONFIG);
 const auth = getAuth(app);
@@ -68,147 +94,20 @@ googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 const state = {
   user: null,
+  householdId: '',
+  household: null,
+  role: 'owner',
   providers: structuredClone(DEFAULT_PROVIDERS),
   monthsByKey: {},
+  reimbursements: [],
+  invitations: [],
+  pendingInvitesForMe: [],
   history: [],
-  unsubs: []
+  personalExpenses: [],
+  showUnmaskedAccounts: false,
+  householdUnsubs: [],
+  personalUnsubs: []
 };
-
-function stripSensitive(obj) {
-  if (!obj || typeof obj !== 'object') return obj;
-  if (Array.isArray(obj)) return obj.map(stripSensitive);
-  const out = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (FORBIDDEN_KEYS.has(k)) continue;
-    out[k] = v && typeof v === 'object' ? stripSensitive(v) : v;
-  }
-  return out;
-}
-
-function getOrderedProviders() {
-  return PROVIDER_ORDER.map((id) => ({ ...DEFAULT_PROVIDERS[id], ...(state.providers[id] || {}), id }));
-}
-
-function buildFingerprint(providerId, bill) {
-  if (bill.invoiceNo) return `inv:${providerId}:${String(bill.invoiceNo).trim()}`;
-  const invMonth = bill.invoiceMonth || '';
-  const due = bill.due || '';
-  return `${providerId}:${invMonth}:${bill.amount}:${due}`;
-}
-
-function findDuplicateMonth(providerId, bill, targetMonth) {
-  if (!bill || !Number.isFinite(bill.amount) || bill.amount <= 0) return '';
-  const fp = bill.fingerprint || buildFingerprint(providerId, bill);
-
-  const monthKeys = Object.keys(state.monthsByKey).sort();
-  for (const otherMonth of monthKeys) {
-    if (otherMonth === targetMonth) continue;
-    const otherBill = state.monthsByKey[otherMonth]?.bills?.[providerId];
-    if (!otherBill || !Number.isFinite(otherBill.amount) || otherBill.amount <= 0) continue;
-    if (otherBill.duplicateOf) continue;
-
-    const otherFp = otherBill.fingerprint || buildFingerprint(providerId, otherBill);
-    const sameInvoice =
-      (bill.invoiceNo && otherBill.invoiceNo && String(bill.invoiceNo) === String(otherBill.invoiceNo)) ||
-      (fp && otherFp && fp === otherFp);
-
-    if (!sameInvoice) continue;
-    if (otherBill.settled || (otherMonth < targetMonth && !bill.settled)) {
-      return otherMonth;
-    }
-  }
-  return '';
-}
-
-function normalizeMonthBills(month, rawBills = {}) {
-  const bills = {};
-  const providers = getOrderedProviders();
-
-  for (const p of providers) {
-    const existing = rawBills[p.id];
-    if (p.id === 'security') {
-      const amount = Number.isFinite(existing?.amount) ? existing.amount : Number(p.fixed || 500);
-      const shareRate = Number(p.share || 0) / 100;
-      const settled = Boolean(existing?.settled);
-      bills.security = {
-        account: 'monthly',
-        amount,
-        shareRate,
-        shareAmount: Math.round(amount * shareRate * 100) / 100,
-        invoiceMonth: existing?.invoiceMonth || month,
-        due: existing?.due || '',
-        paymentStatus: existing?.paymentStatus || '',
-        source: existing?.source || 'Monthly Security Fund',
-        settled,
-        settledAt: existing?.settledAt || null,
-        duplicateOf: '',
-        fingerprint: `security:${month}:${amount}`
-      };
-      continue;
-    }
-
-    if (!existing || !Number.isFinite(existing.amount) || existing.amount <= 0) continue;
-    if (existing.amount === 0 && /zero outstanding balance/i.test(existing.source || '')) continue;
-
-    const shareRate = Number(p.share || 0) / 100;
-    const item = {
-      ...stripSensitive(existing),
-      account: existing.account || p.account || '',
-      amount: existing.amount,
-      shareRate,
-      shareAmount: Math.round(existing.amount * shareRate * 100) / 100,
-      invoiceMonth: existing.invoiceMonth || month,
-      due: existing.due || '',
-      paymentStatus: existing.paymentStatus || '',
-      source: existing.source || 'Verified provider response',
-      settled: Boolean(existing.settled),
-      settledAt: existing.settledAt || null
-    };
-    item.fingerprint = existing.fingerprint || buildFingerprint(p.id, item);
-    item.duplicateOf = existing.settled ? '' : findDuplicateMonth(p.id, item, month);
-    bills[p.id] = item;
-  }
-
-  return bills;
-}
-
-function computeTotals(month, bills) {
-  let payableShareTotal = 0;
-  let settledShareTotal = 0;
-  let grossBillTotal = 0;
-  let pendingProvidersCount = 0;
-  let duplicateCount = 0;
-  let billCount = 0;
-
-  for (const p of getOrderedProviders()) {
-    const b = bills[p.id];
-    if (!b || !Number.isFinite(b.amount) || b.amount <= 0) {
-      pendingProvidersCount++;
-      continue;
-    }
-    billCount++;
-    const shareAmt = (b.amount * Number(p.share || 0)) / 100;
-    if (b.duplicateOf) {
-      duplicateCount++;
-    } else if (b.settled) {
-      settledShareTotal += shareAmt;
-      grossBillTotal += b.amount;
-    } else {
-      payableShareTotal += shareAmt;
-      grossBillTotal += b.amount;
-    }
-  }
-
-  return {
-    payableShareTotal: Math.round(payableShareTotal * 100) / 100,
-    settledShareTotal: Math.round(settledShareTotal * 100) / 100,
-    grossBillTotal: Math.round(grossBillTotal * 100) / 100,
-    duplicateCount,
-    pendingProvidersCount,
-    billCount,
-    complete: pendingProvidersCount === 0
-  };
-}
 
 function el(tag, text, parent, cls = '') {
   const e = document.createElement(tag);
@@ -224,62 +123,264 @@ function setSyncStatus(text, isOffline = false) {
   pill.classList.toggle('offline', isOffline);
 }
 
+async function sha256Hex(str) {
+  const bytes = new TextEncoder().encode(str);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function applyRoleTheme() {
+  const isCousin = state.role === 'cousin';
+  document.body.classList.toggle('theme-cousin', isCousin);
+  $('roleBadge').textContent = isCousin ? 'Cousin (Receivable)' : 'Owner (Payable)';
+  $('roleBadge').className = isCousin ? 'badge info' : 'badge ok';
+  $('householdSubtitle').textContent = state.household?.name
+    ? `${state.household.name} · Shared household ledger`
+    : 'Shared household utility ledger';
+  $('openPayModalBtn').hidden = isCousin;
+  $('inviteOwnerControls').hidden = isCousin;
+}
+
+function switchTab(name) {
+  const tabs = ['dashboard', 'history', 'members', 'settings'];
+  const panelMap = {
+    dashboard: 'dashboardPanel',
+    history: 'historyPanel',
+    members: 'membersPanel',
+    settings: 'settingsPanel'
+  };
+  const btnMap = {
+    dashboard: 'tabDashboard',
+    history: 'tabHistory',
+    members: 'tabMembers',
+    settings: 'tabSettings'
+  };
+  for (const t of tabs) {
+    const active = t === name;
+    $(panelMap[t]).hidden = !active;
+    $(btnMap[t]).setAttribute('aria-selected', String(active));
+  }
+  if (name === 'settings') renderSettingsForm();
+}
+
+$('tabDashboard').onclick = () => switchTab('dashboard');
+$('tabHistory').onclick = () => switchTab('history');
+$('tabMembers').onclick = () => switchTab('members');
+$('tabSettings').onclick = () => switchTab('settings');
+
+$('toggleMaskBtn').onclick = () => {
+  state.showUnmaskedAccounts = !state.showUnmaskedAccounts;
+  $('toggleMaskBtn').textContent = state.showUnmaskedAccounts ? 'Hide account numbers' : 'Show account numbers';
+  renderDashboard();
+};
+
+$('month').onchange = () => renderAll();
+
+function formatMemberLabel(uid) {
+  if (!uid) return '—';
+  const m = state.household?.members?.[uid];
+  if (m?.displayName) return m.displayName;
+  if (m?.email) return m.email.split('@')[0];
+  return uid === state.user?.uid ? 'You' : 'Member';
+}
+
+function renderInviteBanner() {
+  const banner = $('inviteBanner');
+  banner.replaceChildren();
+  const pending = state.pendingInvitesForMe.filter((inv) => inv.status === 'pending' && inv.householdId !== state.householdId);
+  if (!pending.length) {
+    banner.hidden = true;
+    return;
+  }
+  banner.hidden = false;
+  const inv = pending[0];
+  const info = el('div', '', banner);
+  el('strong', `Household Invitation from ${inv.ownerEmail || 'Owner'}`, info);
+  el('div', `Join shared household "${inv.householdName || 'Shared Household'}" as Cousin`, info, 'subtitle');
+
+  const actions = el('div', '', banner, 'card-actions');
+  const accBtn = el('button', 'Accept Invitation', actions, 'sm');
+  accBtn.type = 'button';
+  accBtn.onclick = () => acceptHouseholdInvite(inv);
+
+  const decBtn = el('button', 'Decline', actions, 'secondary sm');
+  decBtn.type = 'button';
+  decBtn.onclick = () => declineHouseholdInvite(inv);
+}
+
+function renderHeroAndPending(month, summary) {
+  const isCousin = state.role === 'cousin';
+  $('heroEyebrow').textContent = isCousin
+    ? 'Receivable from owner · Remaining balance (PKR)'
+    : 'Total I owe cousin · Remaining balance (PKR)';
+  $('total').textContent = `Rs. ${money(summary.remainingOwedByOwner)}`;
+
+  const statsEl = $('heroStats');
+  statsEl.replaceChildren();
+  const statPairs = isCousin
+    ? [
+        ['Shared utilities total', `Rs. ${money(summary.grossSharedExpenses)}`],
+        ['My own share', `Rs. ${money(summary.cousinShareTotal)}`],
+        ['Receivable share', `Rs. ${money(summary.ownerShareTotal)}`],
+        ['Already received', `Rs. ${money(summary.confirmedPaidTotal)}`],
+        ['Pending my confirm', `Rs. ${money(summary.pendingConfirmationTotal)}`]
+      ]
+    : [
+        ['Shared utilities total', `Rs. ${money(summary.grossSharedExpenses)}`],
+        ['My total share', `Rs. ${money(summary.ownerShareTotal)}`],
+        ['Confirmed paid', `Rs. ${money(summary.confirmedPaidTotal)}`],
+        ['Awaiting confirm', `Rs. ${money(summary.pendingConfirmationTotal)}`]
+      ];
+
+  for (const [label, val] of statPairs) {
+    const box = el('div', '', statsEl);
+    el('div', label, box, 'hero-stat-label');
+    el('div', val, box, 'hero-stat-val');
+  }
+
+  const metaParts = [];
+  if (summary.pendingBillCount > 0) {
+    metaParts.push(`Partial total · ${summary.pendingBillCount} bill(s) missing`);
+  } else {
+    metaParts.push('All 5 monthly bills recorded ✓');
+  }
+  if (summary.duplicateCount > 0) metaParts.push(`${summary.duplicateCount} duplicate invoice excluded`);
+  $('complete').textContent = metaParts.join(' · ');
+
+  $('openPayModalBtn').disabled = summary.remainingOwedByOwner <= 0.01;
+
+  // Pending reimbursements confirmation panel
+  const pendingConfirmations = state.reimbursements.filter(
+    (r) => r.month === month && r.status === 'pending_confirmation'
+  );
+  const confirmBox = $('pendingConfirmSection');
+  confirmBox.replaceChildren();
+  if (!pendingConfirmations.length) {
+    confirmBox.hidden = true;
+    return;
+  }
+
+  confirmBox.hidden = false;
+  el(
+    'strong',
+    isCousin
+      ? `Action required: Confirm ${pendingConfirmations.length} reimbursement payment(s) received`
+      : `Awaiting cousin confirmation (${pendingConfirmations.length} payment(s))`,
+    confirmBox
+  );
+
+  for (const pay of pendingConfirmations) {
+    const row = el('div', '', confirmBox, 'pending-item');
+    const targetName = pay.billId === 'monthly_all' ? 'Monthly balance' : DEFAULT_PROVIDERS[pay.billId]?.name || pay.billId;
+    const left = el('div', '', row);
+    el('div', `Rs. ${money(pay.amount)} · ${targetName}`, left, 'bill-title');
+    el(
+      'div',
+      `Submitted ${pay.paidDate || 'today'} by ${formatMemberLabel(pay.paidByUid)}${pay.note ? ` · ${pay.note}` : ''}`,
+      left,
+      'meta-line'
+    );
+
+    const btns = el('div', '', row, 'card-actions');
+    if (pay.paidByUid !== state.user?.uid) {
+      const okBtn = el('button', 'Confirm Received', btns, 'sm');
+      okBtn.type = 'button';
+      okBtn.onclick = () => respondToReimbursement(pay, 'confirmed');
+
+      const rejBtn = el('button', 'Reject', btns, 'secondary sm');
+      rejBtn.type = 'button';
+      rejBtn.onclick = () => respondToReimbursement(pay, 'rejected');
+    } else {
+      const cancelBtn = el('button', 'Cancel', btns, 'secondary sm');
+      cancelBtn.type = 'button';
+      cancelBtn.onclick = () => cancelPendingReimbursement(pay);
+    }
+  }
+}
+
 function renderDashboard() {
   const month = $('month').value || currentCalendarMonth();
   const rawBills = state.monthsByKey[month]?.bills || {};
-  const bills = normalizeMonthBills(month, rawBills);
-  const totals = computeTotals(month, bills);
+  const bills = normalizeMonthBills(month, rawBills, state.providers, state.monthsByKey);
+  const summary = computeHouseholdMonthSummary(month, bills, state.reimbursements, state.providers);
 
+  renderHeroAndPending(month, summary);
+
+  const isCousin = state.role === 'cousin';
   $('bills').replaceChildren();
 
-  for (const p of getOrderedProviders()) {
+  for (const p of getOrderedProviders(state.providers)) {
     const b = bills[p.id];
-    const known = b && Number.isFinite(b.amount) && b.amount > 0;
-    const shareAmt = known ? (b.amount * Number(p.share || 0)) / 100 : 0;
-    const isExcluded = Boolean(b?.settled || b?.duplicateOf);
+    const known = Boolean(b && Number.isFinite(b.amount) && b.amount > 0);
+    const bs = summary.billStatus[p.id];
+    const roleShare = known ? (isCousin ? b.cousinShareAmount : b.ownerShareAmount) : 0;
+    const sharePct = isCousin ? (b?.cousinShare ?? p.cousinShare) : (b?.ownerShare ?? p.ownerShare);
+    const isExcluded = Boolean(b?.duplicateOf || (!isCousin && bs?.status === 'settled'));
 
     const card = el('article', '', $('bills'), `bill-card${isExcluded ? ' is-settled' : ''}`);
     const head = el('div', '', card, 'bill-head');
-    const titleBox = el('div', '', head);
-    el('h3', p.name, titleBox, 'bill-title');
+
+    const idWrap = el('div', '', head, 'bill-id');
+    el('div', PROVIDER_ICONS[p.id] || '📄', idWrap, 'bill-icon');
+    const titleWrap = el('div', '', idWrap);
+    el('h3', p.name, titleWrap, 'bill-title');
     if (p.id !== 'security' && p.account) {
-      el('div', `Account: ${p.account}`, titleBox, 'meta-line');
+      const accDisplay = state.showUnmaskedAccounts ? p.account : maskAccount(p.account);
+      el('div', `Account: ${accDisplay}`, titleWrap, 'meta-line');
     }
 
-    const shareEl = el(
+    el(
       'div',
-      known ? `Rs. ${money(shareAmt)}` : 'Pending',
+      known ? `Rs. ${money(roleShare)}` : 'Pending',
       head,
       `bill-share${!known ? ' pending' : isExcluded ? ' excluded' : ''}`
     );
-    if (known && b.settled) shareEl.title = 'Settled and excluded from due total';
 
     const badges = el('div', '', card, 'badges');
     if (known) {
       el('span', `Invoice: ${b.invoiceMonth || month}`, badges, b.invoiceMonth && b.invoiceMonth !== month ? 'badge info' : 'badge');
       if (b.due) el('span', `Due: ${b.due}`, badges, 'badge');
-      if (b.paymentStatus) {
-        const payCls = /paid/i.test(b.paymentStatus) && !/unpaid/i.test(b.paymentStatus) ? 'badge ok' : 'badge warn';
-        el('span', `Portal: ${b.paymentStatus}`, badges, payCls);
+      if (b.providerPaymentStatus) {
+        const payOk = /paid/i.test(b.providerPaymentStatus) && !/unpaid/i.test(b.providerPaymentStatus);
+        el('span', `Provider: ${b.providerPaymentStatus}`, badges, payOk ? 'badge ok' : 'badge warn');
       }
-      if (b.settled) el('span', 'Settled ✓', badges, 'badge ok');
-      if (b.duplicateOf) el('span', `Duplicate (in ${b.duplicateOf})`, badges, 'badge danger');
+      if (b.duplicateOf) {
+        el('span', `Duplicate (in ${b.duplicateOf})`, badges, 'badge danger');
+      } else if (bs) {
+        if (bs.status === 'settled') el('span', 'Reimbursement: Settled ✓', badges, 'badge ok');
+        else if (bs.status === 'pending_confirmation') el('span', `Reimbursement: Rs. ${money(bs.pendingConfirmation)} awaiting confirm`, badges, 'badge warn');
+        else if (bs.status === 'partial') el('span', `Reimbursement: Rs. ${money(bs.confirmedPaid)} confirmed`, badges, 'badge info');
+        else if (bs.status === 'no_owner_share') el('span', 'Cousin 100% / Owner 0%', badges, 'badge');
+        else el('span', `Reimbursement due: Rs. ${money(bs.remainingShare)}`, badges, 'badge warn');
+      }
     } else {
-      el('span', `${p.share}% share · pending`, badges, 'badge warn');
+      el('span', `My share ${sharePct}% · not fetched`, badges, 'badge warn');
     }
 
     el(
       'div',
-      known ? `Original bill Rs. ${money(b.amount)} × ${p.share}% · ${b.source || 'Saved'}` : 'Bill not fetched yet for this cycle',
+      known
+        ? `Total bill Rs. ${money(b.amount)} · Split ${b.ownerShare}% owner / ${b.cousinShare}% cousin · ${b.source || 'Saved'}`
+        : `Split ${p.ownerShare}% owner / ${p.cousinShare}% cousin`,
       card,
       'meta-line'
     );
 
-    if (known) {
-      const actions = el('div', '', card, 'card-actions');
-      const settleBtn = el('button', b.settled ? 'Undo settled' : 'Mark as settled', actions, 'secondary sm');
-      settleBtn.type = 'button';
-      settleBtn.onclick = () => toggleSettled(month, p.id, !b.settled);
+    const actions = el('div', '', card, 'card-actions');
+    if (known && !isCousin && !b.duplicateOf && bs && bs.remainingShare > 0.01 && summary.remainingOwedByOwner > 0.01) {
+      const payThisBtn = el('button', `Mark as Paid (Rs. ${money(Math.min(bs.remainingShare, summary.remainingOwedByOwner))})`, actions, 'sm');
+      payThisBtn.type = 'button';
+      payThisBtn.onclick = () =>
+        openPaymentModal({
+          billId: p.id,
+          suggestedAmount: Math.min(bs.remainingShare, summary.remainingOwedByOwner)
+        });
+    }
+
+    if (p.id !== 'security' && p.account) {
+      const refetchBtn = el('button', known ? '↻ Re-fetch' : '↻ Fetch bill', actions, 'secondary sm');
+      refetchBtn.type = 'button';
+      refetchBtn.onclick = () => fetchProvidersFlow([p], { force: true });
     }
 
     if (p.id !== 'security') {
@@ -302,57 +403,128 @@ function renderDashboard() {
       invMonthInput.type = 'month';
       invMonthInput.value = b?.invoiceMonth || month;
 
-      const saveBtn = el('button', 'Save manual bill', form, 'full');
+      const provPayInput = el('input', '', form);
+      provPayInput.type = 'text';
+      provPayInput.placeholder = 'Provider status (e.g. Paid / Unpaid)';
+      provPayInput.value = b?.providerPaymentStatus || '';
+
+      const saveBtn = el('button', 'Save shared bill', form, 'full sm');
       saveBtn.type = 'button';
       saveBtn.onclick = async () => {
         const val = +amtInput.value;
         if (!Number.isFinite(val) || val <= 0) return;
-        await saveBillToFirestore(month, p, {
+        await saveBillToHousehold(month, p, {
           amount: val,
           due: dueInput.value || '',
           invoiceMonth: invMonthInput.value || month,
-          paymentStatus: b?.paymentStatus || '',
-          source: 'Manual entry'
+          paymentStatus: provPayInput.value.trim(),
+          source: `Manual entry (${formatMemberLabel(state.user?.uid)})`
         });
       };
     }
   }
 
-  $('total').textContent = `Rs. ${money(totals.payableShareTotal)}`;
-  const summaryParts = [];
-  if (totals.settledShareTotal > 0) summaryParts.push(`Rs. ${money(totals.settledShareTotal)} settled`);
-  if (totals.duplicateCount > 0) summaryParts.push(`${totals.duplicateCount} duplicate excluded`);
-  if (totals.pendingProvidersCount > 0) summaryParts.push(`${totals.pendingProvidersCount} missing`);
-  $('complete').textContent = summaryParts.length ? summaryParts.join(' · ') : 'All bills accounted for ✓';
+  renderPersonalExpenses();
+}
+
+function renderPersonalExpenses() {
+  const listEl = $('personalList');
+  listEl.replaceChildren();
+  const total = state.personalExpenses.reduce((sum, e) => sum + Number(e.amount || 0), 0);
+  $('personalTotalBadge').textContent = `Private total: Rs. ${money(total)}`;
+
+  if (!state.personalExpenses.length) {
+    el('div', 'No private personal expenses added.', listEl, 'meta-line');
+    return;
+  }
+
+  const sorted = [...state.personalExpenses].sort((a, b) => (b.month || '').localeCompare(a.month || ''));
+  for (const exp of sorted) {
+    const row = el('div', '', listEl, 'member-row');
+    const info = el('div', '', row);
+    el('strong', exp.title, info);
+    el(
+      'div',
+      `Month: ${exp.month || '—'}${exp.due ? ` · Due: ${exp.due}` : ''} · ${exp.paid ? 'Paid ✓' : 'Unpaid'}`,
+      info,
+      'meta-line'
+    );
+    const right = el('div', '', row, 'card-actions');
+    el('strong', `Rs. ${money(exp.amount)}`, right);
+    const toggleBtn = el('button', exp.paid ? 'Mark unpaid' : 'Mark paid', right, 'secondary sm');
+    toggleBtn.type = 'button';
+    toggleBtn.onclick = async () => {
+      await updateDoc(doc(db, 'users', state.user.uid, 'personalExpenses', exp.id), {
+        paid: !exp.paid
+      });
+    };
+    const delBtn = el('button', 'Delete', right, 'ghost');
+    delBtn.type = 'button';
+    delBtn.onclick = () => deleteDoc(doc(db, 'users', state.user.uid, 'personalExpenses', exp.id));
+  }
 }
 
 function renderHistory() {
-  const summaryBody = $('monthlySummaryBody');
-  summaryBody.replaceChildren();
+  const sumBody = $('monthlySummaryBody');
+  sumBody.replaceChildren();
   const keys = Object.keys(state.monthsByKey).sort((a, b) => b.localeCompare(a));
 
   if (!keys.length) {
-    const tr = el('tr', '', summaryBody);
-    const td = el('td', 'No monthly records stored in Firestore yet.', tr);
-    td.colSpan = 5;
+    const tr = el('tr', '', sumBody);
+    const td = el('td', 'No monthly shared invoices stored yet.', tr);
+    td.colSpan = 8;
   } else {
     for (const m of keys) {
-      const docData = state.monthsByKey[m] || {};
-      const bills = normalizeMonthBills(m, docData.bills || {});
-      const totals = computeTotals(m, bills);
-      const tr = el('tr', '', summaryBody);
-      const mCell = el('td', '', tr);
-      const btn = el('button', m, mCell, 'ghost');
-      btn.type = 'button';
-      btn.onclick = () => {
+      const bills = normalizeMonthBills(m, state.monthsByKey[m]?.bills || {}, state.providers, state.monthsByKey);
+      const s = computeHouseholdMonthSummary(m, bills, state.reimbursements, state.providers);
+      const tr = el('tr', '', sumBody);
+      const tdMonth = el('td', '', tr);
+      const linkBtn = el('button', m, tdMonth, 'ghost');
+      linkBtn.type = 'button';
+      linkBtn.onclick = () => {
         $('month').value = m;
         switchTab('dashboard');
         renderAll();
       };
-      el('td', `Rs. ${money(totals.payableShareTotal)}`, tr);
-      el('td', `Rs. ${money(totals.settledShareTotal)}`, tr);
-      el('td', `${totals.billCount} / ${PROVIDER_ORDER.length}`, tr);
-      el('td', totals.complete ? 'Complete' : `${totals.pendingProvidersCount} pending`, tr);
+      el('td', `Rs. ${money(s.grossSharedExpenses)}`, tr);
+      el('td', `Rs. ${money(s.ownerShareTotal)}`, tr);
+      el('td', `Rs. ${money(s.cousinShareTotal)}`, tr);
+      el('td', `Rs. ${money(s.confirmedPaidTotal)}`, tr);
+      el('td', `Rs. ${money(s.pendingConfirmationTotal)}`, tr);
+      el('td', `Rs. ${money(s.remainingOwedByOwner)}`, tr);
+      el('td', `${s.recordedBillCount}/${PROVIDER_ORDER.length}`, tr);
+    }
+  }
+
+  const payBody = $('reimbursementBody');
+  payBody.replaceChildren();
+  const sortedPays = [...state.reimbursements].sort((a, b) => (b.paidDate || '').localeCompare(a.paidDate || ''));
+  if (!sortedPays.length) {
+    const tr = el('tr', '', payBody);
+    const td = el('td', 'No reimbursements recorded yet.', tr);
+    td.colSpan = 8;
+  } else {
+    for (const p of sortedPays) {
+      const tr = el('tr', '', payBody);
+      el('td', p.paidDate || '—', tr);
+      el('td', p.month || '—', tr);
+      el('td', p.billId === 'monthly_all' ? 'Monthly balance' : DEFAULT_PROVIDERS[p.billId]?.name || p.billId, tr);
+      el('td', `Rs. ${money(p.amount)}`, tr);
+      el('td', formatMemberLabel(p.paidByUid), tr);
+      el('td', p.status === 'confirmed' ? `Confirmed ✓ (${formatMemberLabel(p.confirmedByUid)})` : p.status, tr);
+      el('td', p.note || '—', tr);
+      const actTd = el('td', '', tr);
+      if (p.status === 'pending_confirmation' && p.paidByUid !== state.user?.uid) {
+        const okBtn = el('button', 'Confirm Received', actTd, 'sm');
+        okBtn.type = 'button';
+        okBtn.onclick = () => respondToReimbursement(p, 'confirmed');
+      } else if (p.status === 'pending_confirmation' && p.paidByUid === state.user?.uid) {
+        const cBtn = el('button', 'Cancel', actTd, 'secondary sm');
+        cBtn.type = 'button';
+        cBtn.onclick = () => cancelPendingReimbursement(p);
+      } else {
+        el('span', '—', actTd);
+      }
     }
   }
 
@@ -360,120 +532,234 @@ function renderHistory() {
   histBody.replaceChildren();
   if (!state.history.length) {
     const tr = el('tr', '', histBody);
-    const td = el('td', 'Billing history will populate as bills are fetched or updated.', tr);
-    td.colSpan = 8;
+    const td = el('td', 'Bill fetch & update history will appear here.', tr);
+    td.colSpan = 7;
   } else {
-    for (const item of state.history) {
+    for (const h of state.history) {
       const tr = el('tr', '', histBody);
-      el('td', item.reimbursementMonth || '—', tr);
-      el('td', DEFAULT_PROVIDERS[item.provider]?.name || item.provider || '—', tr);
-      el('td', item.invoiceMonth || '—', tr);
-      el('td', `Rs. ${money(item.amount)}`, tr);
-      el('td', `Rs. ${money(item.shareAmount)}`, tr);
-      el('td', item.due || '—', tr);
-      el('td', item.paymentStatus || '—', tr);
-      el('td', item.settled ? 'Yes' : 'No', tr);
+      el('td', h.reimbursementMonth || '—', tr);
+      el('td', DEFAULT_PROVIDERS[h.provider]?.name || h.provider || '—', tr);
+      el('td', h.invoiceMonth || '—', tr);
+      el('td', `Rs. ${money(h.amount)}`, tr);
+      el('td', `Rs. ${money(h.ownerShareAmount)}`, tr);
+      el('td', `Rs. ${money(h.cousinShareAmount)}`, tr);
+      el('td', h.actorLabel || 'Member', tr);
     }
   }
 }
 
-function renderAll() {
-  renderDashboard();
-  renderHistory();
-}
+function renderMembers() {
+  const list = $('membersList');
+  list.replaceChildren();
+  const hh = state.household;
+  if (!hh) return;
+  $('householdMeta').textContent = `Household ID: ${state.householdId}`;
 
-function renderSettingsForm() {
-  const container = $('fields');
-  container.replaceChildren();
+  const entries = Object.values(hh.members || {});
+  for (const m of entries) {
+    const row = el('div', '', list, 'member-row');
+    const left = el('div', '', row, 'bill-id');
+    if (m.photoURL) {
+      const img = el('img', '', left, 'avatar');
+      img.src = m.photoURL;
+      img.alt = m.displayName || m.email || 'Member';
+    }
+    const info = el('div', '', left);
+    el('strong', m.displayName || m.email || m.uid, info);
+    el('div', `${m.email || ''} · Role: ${m.role === 'owner' ? 'Owner' : 'Cousin'}`, info, 'meta-line');
 
-  for (const p of getOrderedProviders()) {
-    const group = el('div', '', container, 'settings-group');
-    el('h4', p.name, group);
+    if (state.role === 'owner' && m.uid !== hh.ownerUid) {
+      const revBtn = el('button', 'Revoke Access', row, 'danger sm');
+      revBtn.type = 'button';
+      revBtn.onclick = () => revokeHouseholdMember(m);
+    }
+  }
 
-    const fieldSpecs =
-      p.id === 'security'
-        ? [
-            ['fixed', 'Monthly fixed amount (PKR)'],
-            ['share', 'Your share %']
-          ]
-        : p.id === 'nayatel'
-          ? [
-              ['account', 'User ID'],
-              ['ntlno', 'NTL number'],
-              ['password', 'Portal password (session memory only, not saved)'],
-              ['share', 'Your share %']
-            ]
-          : [
-              ['account', 'Account / consumer / reference number'],
-              ['share', 'Your share %']
-            ];
-
-    for (const [prop, label] of fieldSpecs) {
-      el('label', label, group);
-      const input = el('input', '', group);
-      input.dataset.id = p.id;
-      input.dataset.prop = prop;
-      if (prop === 'password') {
-        input.type = 'password';
-        input.autocomplete = 'off';
-        input.value = runtimeSecrets.nayatelPassword || '';
-      } else if (prop === 'account' || prop === 'ntlno') {
-        input.type = 'text';
-        input.value = p[prop] ?? '';
-      } else {
-        input.type = 'number';
-        input.min = 0;
-        input.step = 'any';
-        if (prop === 'share') input.max = 100;
-        input.value = p[prop] ?? '';
+  const invEl = $('invitationsList');
+  invEl.replaceChildren();
+  if (state.role === 'owner' && state.invitations.length) {
+    el('h4', 'Sent Invitations', invEl, 'field-label');
+    for (const inv of state.invitations) {
+      const row = el('div', '', invEl, 'member-row');
+      const left = el('div', '', row);
+      el('strong', inv.inviteeEmail, left);
+      el('div', `Status: ${inv.status}`, left, 'meta-line');
+      if (inv.status === 'pending') {
+        const delBtn = el('button', 'Cancel Invite', row, 'secondary sm');
+        delBtn.type = 'button';
+        delBtn.onclick = () => cancelInvitation(inv);
       }
     }
   }
 }
 
-function switchTab(name) {
-  const isDash = name === 'dashboard';
-  $('dashboardPanel').hidden = !isDash;
-  $('historyPanel').hidden = isDash;
-  $('tabDashboard').setAttribute('aria-selected', String(isDash));
-  $('tabHistory').setAttribute('aria-selected', String(!isDash));
+function renderSettingsForm() {
+  const isOwner = state.role === 'owner';
+  $('householdNameInput').value = state.household?.name || 'Shared Household';
+  $('householdNameInput').disabled = !isOwner;
+  $('save').disabled = !isOwner;
+  $('settingsError').textContent = isOwner
+    ? ''
+    : 'Read-only view: only the Household Owner can modify utility accounts and share percentages.';
+
+  const container = $('fields');
+  container.replaceChildren();
+
+  for (const p of getOrderedProviders(state.providers)) {
+    const group = el('div', '', container, 'settings-group');
+    el('h4', `${PROVIDER_ICONS[p.id] || ''} ${p.name}`, group);
+
+    if (p.id === 'security') {
+      el('label', 'Monthly fixed amount (PKR)', group, 'field-label');
+      const fixedInp = el('input', '', group);
+      fixedInp.type = 'number';
+      fixedInp.min = 0;
+      fixedInp.step = 'any';
+      fixedInp.value = p.fixed ?? 500;
+      fixedInp.dataset.id = p.id;
+      fixedInp.dataset.prop = 'fixed';
+      fixedInp.disabled = !isOwner;
+    } else {
+      el('label', p.id === 'nayatel' ? 'Nayatel User ID' : 'Account / Consumer / Reference No', group, 'field-label');
+      const accInp = el('input', '', group);
+      accInp.type = 'text';
+      accInp.value = p.account ?? '';
+      accInp.dataset.id = p.id;
+      accInp.dataset.prop = 'account';
+      accInp.disabled = !isOwner;
+
+      if (p.id === 'nayatel') {
+        el('label', 'NTL Number', group, 'field-label');
+        const ntlInp = el('input', '', group);
+        ntlInp.type = 'text';
+        ntlInp.value = p.ntlno ?? '';
+        ntlInp.dataset.id = p.id;
+        ntlInp.dataset.prop = 'ntlno';
+        ntlInp.disabled = !isOwner;
+
+        el('label', 'Portal Password (in-memory session only, never stored)', group, 'field-label');
+        const passInp = el('input', '', group);
+        passInp.type = 'password';
+        passInp.autocomplete = 'off';
+        passInp.value = runtimeSecrets.nayatelPassword || '';
+        passInp.dataset.id = p.id;
+        passInp.dataset.prop = 'password';
+      }
+    }
+
+    const pair = el('div', '', group, 'share-pair');
+    const oWrap = el('div', '', pair);
+    el('label', 'My (Owner) share %', oWrap, 'field-label');
+    const oInp = el('input', '', oWrap);
+    oInp.type = 'number';
+    oInp.min = 0;
+    oInp.max = 100;
+    oInp.step = 'any';
+    oInp.value = p.ownerShare;
+    oInp.dataset.id = p.id;
+    oInp.dataset.prop = 'ownerShare';
+    oInp.disabled = !isOwner;
+
+    const cWrap = el('div', '', pair);
+    el('label', 'Cousin share %', cWrap, 'field-label');
+    const cInp = el('input', '', cWrap);
+    cInp.type = 'number';
+    cInp.min = 0;
+    cInp.max = 100;
+    cInp.step = 'any';
+    cInp.value = p.cousinShare;
+    cInp.dataset.id = p.id;
+    cInp.dataset.prop = 'cousinShare';
+    cInp.disabled = !isOwner;
+
+    oInp.oninput = () => {
+      const val = Number(oInp.value);
+      if (Number.isFinite(val) && val >= 0 && val <= 100) cInp.value = roundPkr(100 - val);
+    };
+    cInp.oninput = () => {
+      const val = Number(cInp.value);
+      if (Number.isFinite(val) && val >= 0 && val <= 100) oInp.value = roundPkr(100 - val);
+    };
+  }
 }
 
-$('tabDashboard').onclick = () => switchTab('dashboard');
-$('tabHistory').onclick = () => switchTab('history');
+function renderAll() {
+  applyRoleTheme();
+  renderInviteBanner();
+  renderDashboard();
+  renderHistory();
+  renderMembers();
+  if (!$('settingsPanel').hidden) renderSettingsForm();
+}
 
-$('settingsBtn').onclick = () => {
-  $('config').hidden = !$('config').hidden;
-  if (!$('config').hidden) {
-    renderSettingsForm();
-    $('config').scrollIntoView({ behavior: 'smooth' });
+$('save').onclick = async () => {
+  if (state.role !== 'owner' || !state.householdId) return;
+  $('settingsError').textContent = '';
+
+  const inputs = [...$('fields').querySelectorAll('input')];
+  if (inputs.some((i) => !i.disabled && (!i.checkValidity() || (i.type === 'number' && i.value === '')))) {
+    $('settingsError').textContent = 'Check amounts and percentage inputs.';
+    return;
   }
+
+  const next = structuredClone(state.providers);
+  for (const i of inputs) {
+    const { id, prop } = i.dataset;
+    if (prop === 'password') {
+      runtimeSecrets.nayatelPassword = i.value;
+      continue;
+    }
+    if (!next[id]) next[id] = { ...DEFAULT_PROVIDERS[id] };
+    next[id][prop] = i.type === 'number' ? +i.value : i.value.trim();
+  }
+
+  for (const id of PROVIDER_ORDER) {
+    const check = validateSharePair(next[id].ownerShare, next[id].cousinShare);
+    if (!check.ok) {
+      $('settingsError').textContent = `${DEFAULT_PROVIDERS[id].name}: ${check.message}`;
+      return;
+    }
+    next[id] = stripSensitive({
+      ...DEFAULT_PROVIDERS[id],
+      ...next[id],
+      id,
+      ownerShare: check.ownerShare,
+      cousinShare: check.cousinShare
+    });
+  }
+
+  const newName = $('householdNameInput').value.trim() || 'Shared Household';
+  setSyncStatus('Saving…');
+  await Promise.all([
+    setDoc(
+      doc(db, 'households', state.householdId, 'settings', 'config'),
+      { providers: next, updatedAt: serverTimestamp() },
+      { merge: true }
+    ),
+    updateDoc(doc(db, 'households', state.householdId), {
+      name: newName,
+      updatedAt: serverTimestamp()
+    })
+  ]);
+  setSyncStatus('Synced live');
+  $('notice').textContent = 'Household settings saved and synced.';
 };
 
-$('closeSettings').onclick = () => {
-  $('config').hidden = true;
-};
+async function persistSharedMonth(month, billsMap) {
+  if (!state.householdId) return;
+  const normalized = normalizeMonthBills(month, billsMap, state.providers, state.monthsByKey);
+  const summary = computeHouseholdMonthSummary(month, normalized, state.reimbursements, state.providers);
 
-$('month').onchange = () => {
-  renderAll();
-};
-
-async function persistMonthDoc(month, billsMap) {
-  const uid = state.user?.uid;
-  if (!uid) return;
-  const normalized = normalizeMonthBills(month, billsMap);
-  const totals = computeTotals(month, normalized);
-
-  state.monthsByKey[month] = { month, bills: normalized, totals };
+  state.monthsByKey[month] = { month, bills: normalized, totals: summary };
   renderAll();
 
   setSyncStatus('Saving…');
   await setDoc(
-    doc(db, 'users', uid, 'months', month),
+    doc(db, 'households', state.householdId, 'months', month),
     {
       month,
       bills: stripSensitive(normalized),
-      totals,
+      totals: summary,
       updatedAt: serverTimestamp()
     },
     { merge: true }
@@ -481,114 +767,332 @@ async function persistMonthDoc(month, billsMap) {
   setSyncStatus('Synced live');
 }
 
-async function saveBillToFirestore(month, providerObj, data) {
-  const uid = state.user?.uid;
-  if (!uid) return;
+async function saveBillToHousehold(month, providerObj, data) {
+  if (!state.householdId) return;
   const currentBills = { ...(state.monthsByKey[month]?.bills || {}) };
-  const prev = currentBills[providerObj.id];
-  const shareRate = Number(providerObj.share || 0) / 100;
+  const ownerShare = providerObj.ownerShare;
+  const cousinShare = providerObj.cousinShare;
   const invoiceMonth = data.invoiceMonth || month;
 
   const billEntry = {
     account: providerObj.account || '',
     amount: data.amount,
-    shareRate,
-    shareAmount: Math.round(data.amount * shareRate * 100) / 100,
+    ownerShare,
+    cousinShare,
+    ownerShareAmount: roundPkr((data.amount * ownerShare) / 100),
+    cousinShareAmount: roundPkr((data.amount * cousinShare) / 100),
     invoiceMonth,
     due: data.due || '',
-    paymentStatus: data.paymentStatus || '',
+    providerPaymentStatus: data.paymentStatus || '',
     invoiceNo: data.invoiceNo || '',
     source: data.source || 'Verified provider response',
-    settled: Boolean(prev?.settled && prev?.amount === data.amount && prev?.invoiceMonth === invoiceMonth),
-    settledAt: prev?.settled ? prev.settledAt || null : null,
+    fetchedByUid: state.user?.uid || '',
     fetchedAt: new Date().toISOString()
   };
   billEntry.fingerprint = buildFingerprint(providerObj.id, billEntry);
-  billEntry.duplicateOf = billEntry.settled ? '' : findDuplicateMonth(providerObj.id, billEntry, month);
+  billEntry.duplicateOf = findDuplicateMonth(providerObj.id, billEntry, month, state.monthsByKey);
 
   currentBills[providerObj.id] = billEntry;
-  await persistMonthDoc(month, currentBills);
+  await persistSharedMonth(month, currentBills);
 
-  await addDoc(collection(db, 'users', uid, 'history'), {
+  await addDoc(collection(db, 'households', state.householdId, 'history'), {
     provider: providerObj.id,
     reimbursementMonth: month,
     invoiceMonth,
     amount: billEntry.amount,
-    shareRate,
-    shareAmount: billEntry.shareAmount,
+    ownerShareAmount: billEntry.ownerShareAmount,
+    cousinShareAmount: billEntry.cousinShareAmount,
     due: billEntry.due,
-    paymentStatus: billEntry.paymentStatus,
-    settled: billEntry.settled,
+    providerPaymentStatus: billEntry.providerPaymentStatus,
     duplicateOf: billEntry.duplicateOf,
     fingerprint: billEntry.fingerprint,
     source: billEntry.source,
+    actorUid: state.user?.uid || '',
+    actorLabel: formatMemberLabel(state.user?.uid),
     recordedAt: serverTimestamp()
   });
 
   return billEntry;
 }
 
-async function toggleSettled(month, providerId, nextSettled) {
-  const rawBills = { ...(state.monthsByKey[month]?.bills || {}) };
-  const normalized = normalizeMonthBills(month, rawBills);
-  if (!normalized[providerId]) return;
+function openPaymentModal({ billId = 'monthly_all', suggestedAmount } = {}) {
+  const month = $('month').value || currentCalendarMonth();
+  const bills = normalizeMonthBills(month, state.monthsByKey[month]?.bills || {}, state.providers, state.monthsByKey);
+  const summary = computeHouseholdMonthSummary(month, bills, state.reimbursements, state.providers);
 
-  normalized[providerId] = {
-    ...normalized[providerId],
-    settled: nextSettled,
-    settledAt: nextSettled ? new Date().toISOString() : null,
-    duplicateOf: nextSettled ? '' : normalized[providerId].duplicateOf || ''
+  const select = $('payTarget');
+  select.replaceChildren();
+  const optAll = el('option', `Entire Month Remaining Balance (Rs. ${money(summary.remainingOwedByOwner)})`, select);
+  optAll.value = 'monthly_all';
+
+  for (const p of getOrderedProviders(state.providers)) {
+    const bs = summary.billStatus[p.id];
+    if (bs && bs.remainingShare > 0.01) {
+      const opt = el('option', `${p.name} (Remaining Rs. ${money(Math.min(bs.remainingShare, summary.remainingOwedByOwner))})`, select);
+      opt.value = p.id;
+    }
+  }
+  select.value = [...select.options].some((o) => o.value === billId) ? billId : 'monthly_all';
+
+  const syncAmount = () => {
+    if (suggestedAmount !== undefined && select.value === billId) {
+      $('payAmount').value = roundPkr(suggestedAmount);
+    } else if (select.value === 'monthly_all') {
+      $('payAmount').value = roundPkr(summary.remainingOwedByOwner);
+    } else {
+      const rem = summary.billStatus[select.value]?.remainingShare ?? summary.remainingOwedByOwner;
+      $('payAmount').value = roundPkr(Math.min(rem, summary.remainingOwedByOwner));
+    }
   };
-  await persistMonthDoc(month, normalized);
+  syncAmount();
+  select.onchange = syncAmount;
+
+  $('payDate').value = todayIso();
+  $('payNote').value = '';
+  $('payStatus').textContent = '';
+  $('payModalHint').textContent = `Reimbursement period ${month} · Cousin must click "Confirm Received" before balance updates.`;
+
+  const modal = $('paymentModal');
+  $('payCancel').onclick = () => modal.close();
+
+  $('paymentForm').onsubmit = async (e) => {
+    e.preventDefault();
+    $('payStatus').textContent = '';
+    const target = select.value;
+    const maxAllowed =
+      target === 'monthly_all'
+        ? summary.remainingOwedByOwner
+        : Math.min(summary.billStatus[target]?.remainingShare ?? 0, summary.remainingOwedByOwner);
+
+    const check = validateNewReimbursement({
+      billId: target,
+      amount: $('payAmount').value,
+      month,
+      maxRemaining: maxAllowed,
+      existingPayments: state.reimbursements
+    });
+    if (!check.ok) {
+      $('payStatus').textContent = check.message;
+      return;
+    }
+
+    const submitBtn = $('paySubmit');
+    submitBtn.disabled = true;
+    try {
+      await addDoc(collection(db, 'households', state.householdId, 'reimbursements'), {
+        month,
+        billId: target,
+        amount: check.amount,
+        paidDate: $('payDate').value || todayIso(),
+        note: $('payNote').value.trim(),
+        paidByUid: state.user.uid,
+        status: 'pending_confirmation',
+        clientNonce: crypto.randomUUID(),
+        createdAt: serverTimestamp()
+      });
+      modal.close();
+      $('notice').textContent = `Submitted Rs. ${money(check.amount)} payment — awaiting cousin confirmation.`;
+    } catch (err) {
+      $('payStatus').textContent = err.message;
+    } finally {
+      submitBtn.disabled = false;
+    }
+  };
+
+  modal.showModal();
 }
 
-$('save').onclick = async () => {
-  const uid = state.user?.uid;
-  if (!uid) return;
-  const inputs = [...$('fields').querySelectorAll('input')];
-  if (inputs.some((i) => !i.checkValidity() || (i.type === 'number' && i.value === ''))) {
-    return alert('Check amounts and percentages');
-  }
+$('openPayModalBtn').onclick = () => openPaymentModal();
 
-  const updated = structuredClone(state.providers);
-  for (const i of inputs) {
-    const id = i.dataset.id;
-    const prop = i.dataset.prop;
-    if (prop === 'password') {
-      runtimeSecrets.nayatelPassword = i.value;
-      continue;
-    }
-    if (!updated[id]) updated[id] = { ...DEFAULT_PROVIDERS[id] };
-    updated[id][prop] = i.type === 'number' ? +i.value : i.value.trim();
-  }
-
-  const sanitized = {};
-  for (const id of PROVIDER_ORDER) {
-    sanitized[id] = stripSensitive({ ...DEFAULT_PROVIDERS[id], ...(updated[id] || {}), id });
-  }
-
-  state.providers = sanitized;
-  $('config').hidden = true;
-  renderAll();
-
-  setSyncStatus('Saving…');
-  await setDoc(
-    doc(db, 'users', uid, 'settings', 'config'),
-    {
-      providers: sanitized,
-      defaultReimbursementMonth: 'current',
-      updatedAt: serverTimestamp()
-    },
-    { merge: true }
-  );
+async function respondToReimbursement(pay, nextStatus) {
+  if (!state.householdId || pay.paidByUid === state.user?.uid) return;
+  setSyncStatus('Updating…');
+  await updateDoc(doc(db, 'households', state.householdId, 'reimbursements', pay.id), {
+    status: nextStatus,
+    confirmedByUid: state.user.uid,
+    confirmedAt: new Date().toISOString()
+  });
   setSyncStatus('Synced live');
+  $('notice').textContent =
+    nextStatus === 'confirmed'
+      ? `Confirmed receipt of Rs. ${money(pay.amount)} — outstanding balances updated.`
+      : `Marked Rs. ${money(pay.amount)} reimbursement entry as rejected.`;
+}
+
+async function cancelPendingReimbursement(pay) {
+  if (!state.householdId || pay.paidByUid !== state.user?.uid) return;
+  await updateDoc(doc(db, 'households', state.householdId, 'reimbursements', pay.id), {
+    status: 'cancelled'
+  });
+}
+
+$('sendInviteBtn').onclick = async () => {
+  if (state.role !== 'owner' || !state.householdId) return;
+  const email = $('inviteEmailInput').value.trim().toLowerCase();
+  $('inviteStatus').textContent = '';
+  if (!/^[^/\s@]+@[^/\s@]+\.[^/\s@]+$/.test(email)) {
+    $('inviteStatus').textContent = 'Enter a valid Google email address.';
+    return;
+  }
+  if (email === (state.user?.email || '').toLowerCase()) {
+    $('inviteStatus').textContent = 'You are already the household owner.';
+    return;
+  }
+
+  $('sendInviteBtn').disabled = true;
+  try {
+    const codeHash = await sha256Hex(`${state.householdId}:${email}`);
+    const payload = {
+      householdId: state.householdId,
+      householdName: state.household?.name || 'Shared Household',
+      ownerUid: state.user.uid,
+      ownerEmail: state.user.email || '',
+      inviteeEmail: email,
+      codeHash,
+      role: 'cousin',
+      status: 'pending',
+      createdAt: serverTimestamp()
+    };
+    await Promise.all([
+      setDoc(doc(db, 'households', state.householdId, 'invitations', email), payload),
+      setDoc(doc(db, 'householdInvites', `${state.householdId}__${email}`), payload)
+    ]);
+    $('inviteEmailInput').value = '';
+    $('inviteStatus').textContent = `Invitation sent to ${email}. Have them sign in with Google on ${location.origin + location.pathname}.`;
+  } catch (err) {
+    $('inviteStatus').textContent = err.message;
+  } finally {
+    $('sendInviteBtn').disabled = false;
+  }
+};
+
+async function cancelInvitation(inv) {
+  await Promise.all([
+    updateDoc(doc(db, 'households', state.householdId, 'invitations', inv.inviteeEmail), { status: 'revoked' }),
+    updateDoc(doc(db, 'householdInvites', `${state.householdId}__${inv.inviteeEmail}`), { status: 'revoked' }).catch(() => {})
+  ]);
+}
+
+async function revokeHouseholdMember(member) {
+  if (state.role !== 'owner' || member.uid === state.user?.uid) return;
+  await updateDoc(doc(db, 'households', state.householdId), {
+    memberIds: arrayRemove(member.uid),
+    [`members.${member.uid}`]: deleteField(),
+    updatedAt: serverTimestamp()
+  });
+  if (member.email) {
+    const email = member.email.toLowerCase();
+    await updateDoc(doc(db, 'households', state.householdId, 'invitations', email), { status: 'revoked' }).catch(() => {});
+    await updateDoc(doc(db, 'householdInvites', `${state.householdId}__${email}`), { status: 'revoked' }).catch(() => {});
+  }
+  $('notice').textContent = `Removed ${member.email || member.displayName} from household.`;
+}
+
+async function acceptHouseholdInvite(inv) {
+  const user = state.user;
+  if (!user || !user.emailVerified) {
+    $('notice').textContent = 'A verified Google account email is required to accept an invitation.';
+    return;
+  }
+  const email = user.email.toLowerCase();
+  const hid = inv.householdId;
+
+  setSyncStatus('Joining household…');
+  try {
+    // 1. Add user as cousin while invite status is still 'pending' (enforced by Firestore Rules)
+    await updateDoc(doc(db, 'households', hid), {
+      memberIds: arrayUnion(user.uid),
+      [`members.${user.uid}`]: {
+        uid: user.uid,
+        email: user.email || '',
+        displayName: user.displayName || '',
+        photoURL: user.photoURL || '',
+        role: 'cousin',
+        joinedAt: new Date().toISOString()
+      },
+      updatedAt: serverTimestamp()
+    });
+
+    // 2. Flip invite status to accepted and point user profile to shared household
+    await Promise.all([
+      updateDoc(doc(db, 'households', hid, 'invitations', email), {
+        status: 'accepted',
+        acceptedUid: user.uid,
+        acceptedAt: serverTimestamp()
+      }),
+      updateDoc(doc(db, 'householdInvites', `${hid}__${email}`), {
+        status: 'accepted',
+        acceptedUid: user.uid
+      }).catch(() => {}),
+      setDoc(
+        doc(db, 'users', user.uid),
+        { activeHouseholdId: hid, updatedAt: serverTimestamp() },
+        { merge: true }
+      )
+    ]);
+
+    state.householdId = hid;
+    attachHouseholdListeners(hid);
+    $('notice').textContent = `Joined "${inv.householdName || 'Shared Household'}" cleanly!`;
+  } catch (err) {
+    setSyncStatus('Join failed', true);
+    $('notice').textContent = `Could not accept invitation: ${err.message}`;
+  }
+}
+
+async function declineHouseholdInvite(inv) {
+  const email = state.user?.email?.toLowerCase();
+  if (!email) return;
+  await Promise.all([
+    updateDoc(doc(db, 'households', inv.householdId, 'invitations', email), { status: 'declined' }),
+    updateDoc(doc(db, 'householdInvites', `${inv.householdId}__${email}`), { status: 'declined' }).catch(() => {})
+  ]);
+  if (!state.householdId && state.user) {
+    const remainingPending = state.pendingInvitesForMe.some(
+      (i) => i.householdId !== inv.householdId && i.status === 'pending'
+    );
+    if (!remainingPending) {
+      const hid = await backupAndBootstrapOwnerHousehold(state.user);
+      state.householdId = hid;
+      attachHouseholdListeners(hid);
+    }
+  }
+}
+
+$('personalForm').onsubmit = async (e) => {
+  e.preventDefault();
+  if (!state.user) return;
+  const title = $('pTitle').value.trim();
+  const amount = roundPkr($('pAmount').value);
+  const month = $('pMonth').value || currentCalendarMonth();
+  const due = $('pDue').value || '';
+  if (!title || !Number.isFinite(amount) || amount <= 0) return;
+
+  await addDoc(collection(db, 'users', state.user.uid, 'personalExpenses'), {
+    title,
+    amount,
+    month,
+    due,
+    paid: false,
+    privateOnly: true,
+    createdAt: serverTimestamp()
+  });
+  $('pTitle').value = '';
+  $('pAmount').value = '';
+  $('pDue').value = '';
 };
 
 async function callWorkerApi(payload, opts = {}) {
   const user = auth.currentUser;
   if (!user) throw new Error('Please sign in with Google first');
+  const base = resolveApiBase();
+  const host = location.hostname;
+  if (!base && host !== '127.0.0.1' && host !== 'localhost' && !host.endsWith('.workers.dev')) {
+    throw new Error('Cloudflare Worker API URL is not connected in firebase-config.js yet.');
+  }
+
   let token = await user.getIdToken();
-  const endpoint = `${resolveApiBase()}/api/fetch`;
+  const endpoint = `${base}/api/fetch`;
 
   const doPost = (bearer) =>
     fetch(endpoint, {
@@ -605,6 +1109,10 @@ async function callWorkerApi(payload, opts = {}) {
   if (res.status === 401 && !opts.keepalive) {
     token = await user.getIdToken(true);
     res = await doPost(token);
+  }
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  if (!ct.includes('application/json')) {
+    throw new Error(`Backend API returned non-JSON (${ct || 'HTML'}, HTTP ${res.status}). Check Worker URL deployment.`);
   }
   return res;
 }
@@ -624,7 +1132,7 @@ function promptCaptchaModal(accountObj, month, allowLatest, initialChallenge) {
   let lastError = '';
   $('captchaProvider').textContent = accountObj.name;
   $('captchaAccount').textContent =
-    `Account: ${accountObj.account} · Reimbursement: ${month}` +
+    `Account: ${maskAccount(accountObj.account)} · Reimbursement: ${month}` +
     (accountObj.id === 'sngpl' ? ' · Case-sensitive' : '');
   const official = $('captchaOfficial');
   official.href = initialChallenge.officialUrl || '#';
@@ -762,13 +1270,13 @@ function promptCaptchaModal(accountObj, month, allowLatest, initialChallenge) {
   });
 }
 
-$('fetchAll').onclick = async () => {
-  if (!state.user) return;
+async function fetchProvidersFlow(targetProviders, { force = false } = {}) {
+  if (!state.user || !state.householdId) return;
   const btn = $('fetchAll');
   btn.disabled = true;
   const month = $('month').value || currentCalendarMonth();
   const allowLatest = month === currentCalendarMonth();
-  const snapshot = getOrderedProviders().filter((a) => a.id !== 'security');
+  const existingBills = state.monthsByKey[month]?.bills || {};
   $('notice').textContent = 'Checking providers…';
 
   const captchaProviders = new Set(['iesco', 'sngpl']);
@@ -779,16 +1287,20 @@ $('fetchAll').onclick = async () => {
     if (!validMonth || !Number.isFinite(data.amount) || data.amount <= 0) {
       throw new Error('Original monthly invoice amount unavailable');
     }
-    const saved = await saveBillToFirestore(month, p, data);
+    const saved = await saveBillToHousehold(month, p, data);
     const invLabel = saved.invoiceMonth && saved.invoiceMonth !== month ? ` [Invoice ${saved.invoiceMonth}]` : '';
     const dupNote = saved.duplicateOf ? ` (duplicate of ${saved.duplicateOf}, excluded)` : '';
-    const payNote = saved.paymentStatus ? ` (${saved.paymentStatus})` : '';
+    const payNote = saved.providerPaymentStatus ? ` (${saved.providerPaymentStatus})` : '';
     return `${p.name}: Rs. ${money(data.amount)} updated${invLabel}${payNote}${dupNote}`;
   };
 
   const results = await Promise.all(
-    snapshot.map(async (p) => {
+    targetProviders.map(async (p) => {
       if (!p.account) return `${p.name}: add account in Settings`;
+      // Quota conservation: skip if already recorded in shared household doc unless force refresh
+      if (!force && existingBills[p.id] && Number.isFinite(existingBills[p.id].amount) && existingBills[p.id].amount > 0) {
+        return `${p.name}: already synced (Rs. ${money(existingBills[p.id].amount)}) — skipped to save quota`;
+      }
       if (captchaProviders.has(p.id)) {
         captchaQueue.push(p);
         return `${p.name}: waiting for CAPTCHA`;
@@ -823,7 +1335,7 @@ $('fetchAll').onclick = async () => {
   let cancelledAll = false;
   for (let i = 0; i < captchaQueue.length; i++) {
     const p = captchaQueue[i];
-    const idx = snapshot.findIndex((x) => x.id === p.id);
+    const idx = targetProviders.findIndex((x) => x.id === p.id);
     if (cancelledAll) {
       results[idx] = `${p.name}: cancelled (pending)`;
       continue;
@@ -833,12 +1345,7 @@ $('fetchAll').onclick = async () => {
     try {
       results[idx] = `${p.name}: loading CAPTCHA…`;
       $('notice').textContent = results.join('\n');
-      const initRes = await callWorkerApi({
-        provider: p.id,
-        account: p.account,
-        month,
-        allowLatest
-      });
+      const initRes = await callWorkerApi({ provider: p.id, account: p.account, month, allowLatest });
       challenge = await initRes.json();
       if (!challenge.needsCaptcha || !challenge.captchaDataUrl || !challenge.sessionToken) {
         if (initRes.ok && challenge.ok) {
@@ -873,7 +1380,10 @@ $('fetchAll').onclick = async () => {
 
   btn.disabled = false;
   renderAll();
-};
+}
+
+$('fetchAll').onclick = () =>
+  fetchProvidersFlow(getOrderedProviders(state.providers).filter((p) => p.id !== 'security'), { force: false });
 
 function readLegacyLocalData() {
   let localAccounts = null;
@@ -901,163 +1411,203 @@ function updateLocalMigrationHint() {
     Object.values(localRecords).some((r) => Number.isFinite(r?.amount) && r.amount > 0);
   const hint = $('localMigrationHint');
   if (hasAccounts || hasRecords) {
-    hint.textContent = 'Saved local bills/accounts found on this device — sign in to migrate to Cloud Firestore.';
+    hint.textContent = 'Saved local bills/accounts found — sign in to migrate securely into your shared household.';
     hint.style.display = 'inline-flex';
   } else {
     hint.style.display = 'none';
   }
 }
 
-async function migrateLocalStorageToFirestore(user) {
-  const { localAccounts, localRecords } = readLegacyLocalData();
+async function backupAndBootstrapOwnerHousehold(user) {
   const uid = user.uid;
+  const { localAccounts, localRecords } = readLegacyLocalData();
 
-  // Always write basic user metadata cleanly
+  // Gather any prior single-user Firestore data before creating shared household
+  const oldCfgSnap = await getDoc(doc(db, 'users', uid, 'settings', 'config'));
+  const oldMonthsSnap = await getDocs(collection(db, 'users', uid, 'months'));
+  const oldHistorySnap = await getDocs(collection(db, 'users', uid, 'history'));
+
+  const personalMonths = {};
+  oldMonthsSnap.forEach((d) => {
+    personalMonths[d.id] = d.data();
+  });
+  const personalHistory = [];
+  oldHistorySnap.forEach((d) => personalHistory.push(d.data()));
+
+  const hasPriorData =
+    oldCfgSnap.exists() ||
+    Object.keys(personalMonths).length > 0 ||
+    localAccounts !== null ||
+    localRecords !== null;
+
+  // Save non-destructive backup snapshot prior to household migration
+  if (hasPriorData) {
+    const backupRef = doc(db, 'users', uid, 'backups', 'pre_household_v1');
+    const existingBackup = await getDoc(backupRef);
+    if (!existingBackup.exists()) {
+      await setDoc(backupRef, {
+        createdAt: new Date().toISOString(),
+        settingsSnapshot: stripSensitive(oldCfgSnap.exists() ? oldCfgSnap.data() : null),
+        monthsSnapshot: stripSensitive(personalMonths),
+        legacyLocalAccounts: stripSensitive(localAccounts),
+        legacyLocalRecords: stripSensitive(localRecords)
+      });
+    }
+  }
+
+  // Merge providers config from personal Firestore + localStorage
+  const providers = structuredClone(DEFAULT_PROVIDERS);
+  const remoteProviders = oldCfgSnap.exists() ? oldCfgSnap.data()?.providers || {} : {};
+  for (const id of PROVIDER_ORDER) {
+    const src = stripSensitive(remoteProviders[id] || {});
+    const ownerShare = Number.isFinite(src.ownerShare)
+      ? src.ownerShare
+      : Number.isFinite(src.share)
+        ? src.share
+        : DEFAULT_PROVIDERS[id].ownerShare;
+    providers[id] = {
+      ...DEFAULT_PROVIDERS[id],
+      ...src,
+      id,
+      ownerShare,
+      cousinShare: roundPkr(100 - ownerShare)
+    };
+  }
+  if (Array.isArray(localAccounts)) {
+    for (const acc of localAccounts) {
+      if (!acc?.id || !providers[acc.id]) continue;
+      const clean = stripSensitive(acc);
+      if (!providers[acc.id].account && clean.account) providers[acc.id].account = clean.account;
+      if (acc.id === 'nayatel' && !providers.nayatel.ntlno && clean.ntlno) providers.nayatel.ntlno = clean.ntlno;
+    }
+  }
+
+  const hid = `hh_${uid}`;
+  await setDoc(doc(db, 'households', hid), {
+    name: 'Shared Household',
+    ownerUid: uid,
+    memberIds: [uid],
+    members: {
+      [uid]: {
+        uid,
+        email: user.email || '',
+        displayName: user.displayName || '',
+        photoURL: user.photoURL || '',
+        role: 'owner',
+        joinedAt: new Date().toISOString()
+      }
+    },
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+
+  await setDoc(doc(db, 'households', hid, 'settings', 'config'), {
+    providers,
+    updatedAt: serverTimestamp()
+  });
+
+  // Merge monthly bills from personal Firestore + legacy localStorage
+  const mergedMonths = {};
+  for (const [m, mData] of Object.entries(personalMonths)) {
+    mergedMonths[m] = { ...(mData?.bills || {}) };
+  }
+  if (localRecords && typeof localRecords === 'object') {
+    for (const [k, r] of Object.entries(localRecords)) {
+      const match = k.match(/^(\d{4}-\d{2}):([a-z]+):(.*)$/);
+      if (!match || !r || !Number.isFinite(r.amount) || r.amount <= 0) continue;
+      const [, m, provId, acc] = match;
+      if (!DEFAULT_PROVIDERS[provId]) continue;
+      mergedMonths[m] = mergedMonths[m] || {};
+      if (!mergedMonths[m][provId]) {
+        mergedMonths[m][provId] = stripSensitive({
+          ...r,
+          account: acc || providers[provId].account || '',
+          invoiceMonth: r.invoiceMonth || m
+        });
+      }
+    }
+  }
+
+  for (const [m, rawBills] of Object.entries(mergedMonths)) {
+    const normalized = normalizeMonthBills(m, rawBills, providers, {});
+    const summary = computeHouseholdMonthSummary(m, normalized, [], providers);
+    await setDoc(doc(db, 'households', hid, 'months', m), {
+      month: m,
+      bills: normalized,
+      totals: summary,
+      updatedAt: serverTimestamp()
+    });
+  }
+
   await setDoc(
     doc(db, 'users', uid),
-    {
-      email: user.email || '',
-      displayName: user.displayName || '',
-      lastSeenAt: serverTimestamp()
-    },
+    { activeHouseholdId: hid, updatedAt: serverTimestamp() },
     { merge: true }
   );
 
-  // Merge settings cleanly without overwriting newer remote settings
-  const cfgRef = doc(db, 'users', uid, 'settings', 'config');
-  const cfgSnap = await getDoc(cfgRef);
-  const remoteProviders = cfgSnap.exists() ? cfgSnap.data()?.providers || {} : {};
-  const mergedProviders = structuredClone(DEFAULT_PROVIDERS);
-
-  for (const id of PROVIDER_ORDER) {
-    mergedProviders[id] = stripSensitive({ ...DEFAULT_PROVIDERS[id], ...(remoteProviders[id] || {}), id });
-  }
-
-  let settingsChanged = !cfgSnap.exists();
-  if (Array.isArray(localAccounts)) {
-    for (const acc of localAccounts) {
-      if (!acc?.id || !mergedProviders[acc.id]) continue;
-      const cleanLocal = stripSensitive(acc);
-      if (!mergedProviders[acc.id].account && typeof cleanLocal.account === 'string' && cleanLocal.account.trim()) {
-        mergedProviders[acc.id].account = cleanLocal.account.trim();
-        settingsChanged = true;
-      }
-      if (acc.id === 'nayatel' && !mergedProviders.nayatel.ntlno && typeof cleanLocal.ntlno === 'string' && cleanLocal.ntlno.trim()) {
-        mergedProviders.nayatel.ntlno = cleanLocal.ntlno.trim();
-        settingsChanged = true;
-      }
-      if (!cfgSnap.exists() && Number.isFinite(cleanLocal.share)) {
-        mergedProviders[acc.id].share = cleanLocal.share;
-      }
-      if (!cfgSnap.exists() && acc.id === 'security' && Number.isFinite(cleanLocal.fixed)) {
-        mergedProviders.security.fixed = cleanLocal.fixed;
-      }
-    }
-  }
-
-  state.providers = mergedProviders;
-  if (settingsChanged) {
-    await setDoc(
-      cfgRef,
-      {
-        providers: mergedProviders,
-        defaultReimbursementMonth: 'current',
-        ...(localAccounts ? { migratedLocalAt: new Date().toISOString() } : {}),
-        updatedAt: serverTimestamp()
-      },
-      { merge: true }
-    );
-  }
-
-  // Group legacy localStorage records (`YYYY-MM:provider:account`) by month
-  if (localRecords && typeof localRecords === 'object') {
-    const byMonth = {};
-    for (const [k, r] of Object.entries(localRecords)) {
-      const m = k.match(/^(\d{4}-\d{2}):([a-z]+):(.*)$/);
-      if (!m || !r || !Number.isFinite(r.amount) || r.amount <= 0) continue;
-      if (r.amount === 0 && /zero outstanding balance/i.test(r.source || '')) continue;
-      const [, month, provId, acc] = m;
-      if (!DEFAULT_PROVIDERS[provId]) continue;
-      byMonth[month] = byMonth[month] || {};
-      byMonth[month][provId] = stripSensitive({
-        ...r,
-        account: acc || mergedProviders[provId].account || '',
-        invoiceMonth: r.invoiceMonth || month
-      });
-    }
-
-    for (const [month, localMonthBills] of Object.entries(byMonth)) {
-      const mRef = doc(db, 'users', uid, 'months', month);
-      const mSnap = await getDoc(mRef);
-      const remoteBills = mSnap.exists() ? mSnap.data()?.bills || {} : {};
-      const nextBills = { ...remoteBills };
-      let changed = false;
-
-      for (const [provId, rec] of Object.entries(localMonthBills)) {
-        if (!nextBills[provId]) {
-          const shareRate = Number(mergedProviders[provId]?.share || 0) / 100;
-          const entry = {
-            ...rec,
-            shareRate,
-            shareAmount: Math.round(rec.amount * shareRate * 100) / 100,
-            settled: Boolean(rec.settled),
-            source: rec.source || 'Migrated from device'
-          };
-          entry.fingerprint = buildFingerprint(provId, entry);
-          nextBills[provId] = entry;
-          changed = true;
-        }
-      }
-
-      if (changed) {
-        const normalized = normalizeMonthBills(month, nextBills);
-        const totals = computeTotals(month, normalized);
-        await setDoc(
-          mRef,
-          {
-            month,
-            bills: stripSensitive(normalized),
-            totals,
-            updatedAt: serverTimestamp()
-          },
-          { merge: true }
-        );
-      }
-    }
-  }
-
-  // Safely clear legacy localStorage once Firestore writes succeeded
   if (localAccounts !== null || localRecords !== null) {
     localStorage.removeItem('hb.accounts');
     localStorage.removeItem('hb.records');
     localStorage.setItem(`hb.migrated.${uid}`, new Date().toISOString());
-    if (localRecords && Object.keys(localRecords).length > 0) {
-      $('notice').textContent = 'Existing saved bills safely migrated to Cloud Firestore.';
-    }
   }
+
+  return hid;
 }
 
-function attachFirestoreListeners(uid) {
-  for (const unsub of state.unsubs) unsub();
-  state.unsubs = [];
+function attachHouseholdListeners(hid) {
+  for (const unsub of state.householdUnsubs) unsub();
+  state.householdUnsubs = [];
 
-  const cfgUnsub = onSnapshot(
-    doc(db, 'users', uid, 'settings', 'config'),
+  let invUnsub = null;
+  const hhUnsub = onSnapshot(
+    doc(db, 'households', hid),
     (snap) => {
-      if (snap.exists()) {
-        const remote = snap.data()?.providers || {};
-        for (const id of PROVIDER_ORDER) {
-          state.providers[id] = stripSensitive({ ...DEFAULT_PROVIDERS[id], ...(remote[id] || {}), id });
-        }
+      if (!snap.exists() || !(snap.data()?.memberIds || []).includes(state.user?.uid)) {
+        state.household = null;
+        state.householdId = '';
+        state.role = 'owner';
+        setSyncStatus('Access revoked', true);
         renderAll();
+        return;
       }
+      const data = snap.data();
+      state.household = data;
+      state.role = data.ownerUid === state.user?.uid ? 'owner' : 'cousin';
+      if (state.role === 'owner' && !invUnsub) {
+        invUnsub = onSnapshot(
+          collection(db, 'households', hid, 'invitations'),
+          (invSnap) => {
+            const list = [];
+            invSnap.forEach((d) => list.push({ id: d.id, ...d.data() }));
+            state.invitations = list;
+            renderMembers();
+          },
+          () => {}
+        );
+        state.householdUnsubs.push(invUnsub);
+      } else if (state.role !== 'owner' && invUnsub) {
+        invUnsub();
+        invUnsub = null;
+        state.invitations = [];
+      }
+      renderAll();
       setSyncStatus('Synced live');
     },
     (err) => setSyncStatus(`Sync error: ${err.code || err.message}`, true)
   );
 
+  const cfgUnsub = onSnapshot(
+    doc(db, 'households', hid, 'settings', 'config'),
+    (snap) => {
+      if (snap.exists()) {
+        state.providers = snap.data()?.providers || structuredClone(DEFAULT_PROVIDERS);
+        renderAll();
+      }
+    }
+  );
+
   const monthsUnsub = onSnapshot(
-    collection(db, 'users', uid, 'months'),
+    collection(db, 'households', hid, 'months'),
     (snap) => {
       const next = {};
       snap.forEach((d) => {
@@ -1065,24 +1615,108 @@ function attachFirestoreListeners(uid) {
       });
       state.monthsByKey = next;
       renderAll();
-      setSyncStatus('Synced live');
-    },
-    (err) => setSyncStatus(`Sync error: ${err.code || err.message}`, true)
+    }
+  );
+
+  const reimbUnsub = onSnapshot(
+    collection(db, 'households', hid, 'reimbursements'),
+    (snap) => {
+      const list = [];
+      snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
+      state.reimbursements = list;
+      renderAll();
+    }
   );
 
   const histUnsub = onSnapshot(
-    query(collection(db, 'users', uid, 'history'), orderBy('recordedAt', 'desc'), limit(40)),
+    query(collection(db, 'households', hid, 'history'), orderBy('recordedAt', 'desc'), limit(40)),
     (snap) => {
       const list = [];
       snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
       state.history = list;
       renderHistory();
-    },
-    () => {}
+    }
   );
 
-  state.unsubs.push(cfgUnsub, monthsUnsub, histUnsub);
+  state.householdUnsubs.push(hhUnsub, cfgUnsub, monthsUnsub, reimbUnsub, histUnsub);
 }
+
+function attachPersonalListeners(user) {
+  for (const unsub of state.personalUnsubs) unsub();
+  state.personalUnsubs = [];
+
+  const personalUnsub = onSnapshot(
+    collection(db, 'users', user.uid, 'personalExpenses'),
+    (snap) => {
+      const list = [];
+      snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
+      state.personalExpenses = list;
+      renderPersonalExpenses();
+    }
+  );
+  state.personalUnsubs.push(personalUnsub);
+
+  if (user.email && user.emailVerified) {
+    const emailInvUnsub = onSnapshot(
+      query(collection(db, 'householdInvites'), where('inviteeEmail', '==', user.email.toLowerCase())),
+      (snap) => {
+        const list = [];
+        snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
+        state.pendingInvitesForMe = list;
+        renderInviteBanner();
+      },
+      () => {}
+    );
+    state.personalUnsubs.push(emailInvUnsub);
+  }
+}
+
+async function resolveUserHousehold(user) {
+  const uid = user.uid;
+  await setDoc(
+    doc(db, 'users', uid),
+    {
+      email: user.email || '',
+      emailLower: (user.email || '').toLowerCase(),
+      displayName: user.displayName || '',
+      photoURL: user.photoURL || '',
+      lastSeenAt: serverTimestamp()
+    },
+    { merge: true }
+  );
+
+  const hhSnap = await getDocs(query(collection(db, 'households'), where('memberIds', 'array-contains', uid)));
+  if (!hhSnap.empty) {
+    return hhSnap.docs[0].id;
+  }
+
+  // If user has a pending cousin invitation, pause automatic owner household creation until they accept/decline
+  if (user.email && user.emailVerified) {
+    const invSnap = await getDocs(
+      query(collection(db, 'householdInvites'), where('inviteeEmail', '==', user.email.toLowerCase()))
+    );
+    const hasPending = invSnap.docs.some((d) => d.data()?.status === 'pending');
+    if (hasPending) {
+      return '';
+    }
+  }
+
+  return backupAndBootstrapOwnerHousehold(user);
+}
+
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  deferredInstallPrompt = e;
+  $('installBtn').hidden = false;
+});
+
+$('installBtn').onclick = async () => {
+  if (!deferredInstallPrompt) return;
+  deferredInstallPrompt.prompt();
+  await deferredInstallPrompt.userChoice;
+  deferredInstallPrompt = null;
+  $('installBtn').hidden = true;
+};
 
 $('signInBtn').onclick = async () => {
   $('authError').textContent = '';
@@ -1112,14 +1746,24 @@ getRedirectResult(auth).catch((err) => {
 });
 
 onAuthStateChanged(auth, async (user) => {
-  for (const unsub of state.unsubs) unsub();
-  state.unsubs = [];
+  for (const unsub of state.householdUnsubs) unsub();
+  for (const unsub of state.personalUnsubs) unsub();
+  state.householdUnsubs = [];
+  state.personalUnsubs = [];
   state.user = user || null;
 
   if (!user) {
+    state.householdId = '';
+    state.household = null;
+    state.role = 'owner';
     state.providers = structuredClone(DEFAULT_PROVIDERS);
     state.monthsByKey = {};
+    state.reimbursements = [];
+    state.invitations = [];
+    state.pendingInvitesForMe = [];
     state.history = [];
+    state.personalExpenses = [];
+    document.body.classList.remove('theme-cousin');
     $('authView').hidden = false;
     $('appView').hidden = true;
     $('userBar').hidden = true;
@@ -1138,14 +1782,20 @@ onAuthStateChanged(auth, async (user) => {
     $('userAvatar').hidden = true;
   }
 
-  setSyncStatus('Migrating & syncing…');
+  setSyncStatus('Connecting household…');
+  attachPersonalListeners(user);
   try {
-    await migrateLocalStorageToFirestore(user);
-    attachFirestoreListeners(user.uid);
-    renderAll();
+    const hid = await resolveUserHousehold(user);
+    state.householdId = hid;
+    if (hid) {
+      attachHouseholdListeners(hid);
+    } else {
+      setSyncStatus('Pending invitation');
+      renderAll();
+    }
   } catch (err) {
     setSyncStatus(`Sync error: ${err.message}`, true);
-    $('notice').textContent = `Firestore sync failed: ${err.message}`;
+    $('notice').textContent = `Firestore setup failed: ${err.message}`;
   }
 });
 

@@ -1,5 +1,13 @@
-const cacheName = 'hb-v9';
-const assets = ['./', './index.html', './app.js', './firebase-config.js', './manifest.json', './icon.svg'];
+const cacheName = 'hb-v10';
+const assets = [
+  './',
+  './index.html',
+  './app.js',
+  './ledger-logic.js',
+  './firebase-config.js',
+  './manifest.json',
+  './icon.svg'
+];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(

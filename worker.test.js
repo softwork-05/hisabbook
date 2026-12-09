@@ -1,5 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {
+  DEFAULT_PROVIDERS,
+  maskAccount,
+  validateSharePair,
+  normalizeMonthBills,
+  computeHouseholdMonthSummary,
+  validateNewReimbursement,
+  stripSensitive
+} from './public/ledger-logic.js';
 import worker, {
   createWorker,
   parseAmount,
@@ -712,4 +722,123 @@ test('nayatel portal billHistory retrieves original monthly invoice even when pa
     invoiceNo: 'INV-202612',
     source: 'Nayatel Customer Portal (billHistory.php)'
   });
+});
+
+test('two-user household share split, confirmation gating, partial payments, and duplicate prevention', () => {
+  assert.equal(validateSharePair(40, 60).ok, true);
+  assert.equal(validateSharePair(40, 50).ok, false);
+  assert.equal(validateSharePair(-5, 105).ok, false);
+  assert.equal(maskAccount('11111111111111'), '••••1111');
+  assert.equal(maskAccount('monthly'), 'Fixed monthly');
+
+  assert.deepEqual(
+    stripSensitive({ account: 'A1', password: 'pw', sessionToken: 'tok', captcha: 'AB', portalSession: {} }),
+    { account: 'A1' }
+  );
+
+  // December cycle includes Nov IESCO, Nov SNGPL, Dec RWASA, and Rs. 500 Security Fund (250/250); Nayatel missing
+  const decRawBills = {
+    iesco: { account: '111', amount: 3621, invoiceMonth: '2026-11', due: '2026-12-04', paymentStatus: 'Paid' },
+    sngpl: { account: '222', amount: 2000, invoiceMonth: '2026-11', due: '2026-12-10', paymentStatus: 'Unpaid' },
+    rwasa: { account: '333', amount: 1686, invoiceMonth: '2026-12', due: '2026-12-16', paymentStatus: 'Unpaid' }
+  };
+  const decBills = normalizeMonthBills('2026-12', decRawBills, DEFAULT_PROVIDERS, {});
+  assert.equal(decBills.iesco.ownerShareAmount, 3621);
+  assert.equal(decBills.iesco.cousinShareAmount, 0);
+  assert.equal(decBills.sngpl.ownerShareAmount, 800);
+  assert.equal(decBills.sngpl.cousinShareAmount, 1200);
+  assert.equal(decBills.rwasa.ownerShareAmount, 843);
+  assert.equal(decBills.rwasa.cousinShareAmount, 843);
+  assert.equal(decBills.security.ownerShareAmount, 250);
+  assert.equal(decBills.security.cousinShareAmount, 250);
+  assert.equal(decBills.nayatel, undefined); // missing bill never treated as 0
+
+  // Pending reimbursement submitted by Owner MUST NOT decrease remainingOwedByOwner until confirmed by Cousin
+  const payments = [
+    {
+      id: 'p1',
+      month: '2026-12',
+      billId: 'iesco',
+      amount: 2000,
+      paidByUid: 'owner-1',
+      status: 'pending_confirmation',
+      clientNonce: 'n1'
+    }
+  ];
+  const beforeConfirm = computeHouseholdMonthSummary('2026-12', decBills, payments, DEFAULT_PROVIDERS);
+  assert.equal(beforeConfirm.grossSharedExpenses, 7807);
+  assert.equal(beforeConfirm.ownerShareTotal, 5514); // 3621 + 800 + 843 + 250
+  assert.equal(beforeConfirm.cousinShareTotal, 2293); // 0 + 1200 + 843 + 250
+  assert.equal(beforeConfirm.confirmedPaidTotal, 0);
+  assert.equal(beforeConfirm.pendingConfirmationTotal, 2000);
+  assert.equal(beforeConfirm.remainingOwedByOwner, 5514);
+  assert.equal(beforeConfirm.pendingBillCount, 1);
+  assert.equal(beforeConfirm.complete, false);
+
+  // Duplicate / over-limit payment validation while partial pending
+  assert.equal(
+    validateNewReimbursement({
+      billId: 'iesco',
+      amount: 2000,
+      month: '2026-12',
+      maxRemaining: 3621,
+      existingPayments: payments,
+      clientNonce: 'n1'
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateNewReimbursement({
+      billId: 'iesco',
+      amount: 2000,
+      month: '2026-12',
+      maxRemaining: 3621,
+      existingPayments: payments,
+      clientNonce: 'n2'
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateNewReimbursement({
+      billId: 'iesco',
+      amount: 1621,
+      month: '2026-12',
+      maxRemaining: 3621,
+      existingPayments: payments,
+      clientNonce: 'n2'
+    }).ok,
+    true
+  );
+
+  // After Cousin confirms p1, remaining balance updates
+  payments[0].status = 'confirmed';
+  const afterConfirm = computeHouseholdMonthSummary('2026-12', decBills, payments, DEFAULT_PROVIDERS);
+  assert.equal(afterConfirm.confirmedPaidTotal, 2000);
+  assert.equal(afterConfirm.pendingConfirmationTotal, 0);
+  assert.equal(afterConfirm.remainingOwedByOwner, 3514);
+  assert.equal(afterConfirm.billStatus.iesco.status, 'partial');
+
+  // Cross-month duplicate invoice guard: same 2026-11 IESCO invoice fetched under 2027-01 is flagged & excluded
+  const monthsHistory = { '2026-12': { bills: decBills } };
+  const janBills = normalizeMonthBills(
+    '2027-01',
+    { iesco: { account: '111', amount: 3621, invoiceMonth: '2026-11', due: '2026-12-04' } },
+    DEFAULT_PROVIDERS,
+    monthsHistory
+  );
+  assert.equal(janBills.iesco.duplicateOf, '2026-12');
+  const janSummary = computeHouseholdMonthSummary('2027-01', janBills, [], DEFAULT_PROVIDERS);
+  assert.equal(janSummary.duplicateCount, 1);
+  assert.equal(janSummary.ownerShareTotal, 250); // Only Security Fund counts, not duplicate IESCO
+});
+
+test('firestore.rules enforces household membership, non-escalation, 100% splits, and confirmation separation', () => {
+  const rules = fs.readFileSync(new URL('./firestore.rules', import.meta.url), 'utf8');
+  assert.ok(rules.includes('request.auth.uid in householdDoc(householdId).data.memberIds'));
+  assert.ok(rules.includes("request.resource.data.members[request.auth.uid].role == 'cousin'"));
+  assert.ok(rules.includes('entry.ownerShare + entry.cousinShare == 100'));
+  assert.ok(rules.includes('resource.data.paidByUid != request.auth.uid'));
+  assert.ok(rules.includes("match /personalExpenses/{expenseId}"));
+  assert.ok(rules.includes("!('password' in obj)"));
+  assert.ok(rules.includes("!('sessionToken' in obj)"));
 });
