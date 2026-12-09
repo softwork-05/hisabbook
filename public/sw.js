@@ -1,4 +1,4 @@
-const cacheName = 'hb-v12';
+const cacheName = 'hb-v13';
 const assets = [
   './',
   './index.html',

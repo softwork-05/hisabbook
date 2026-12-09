@@ -9,7 +9,8 @@ import {
   normalizeMonthBills,
   computeHouseholdMonthSummary,
   validateNewReimbursement,
-  stripSensitive
+  stripSensitive,
+  resolveHouseholdRole
 } from './public/ledger-logic.js';
 import worker, {
   createWorker,
@@ -842,6 +843,25 @@ test('firestore.rules enforces household membership, non-escalation, 100% splits
   assert.ok(rules.includes("match /personalExpenses/{expenseId}"));
   assert.ok(rules.includes("!('password' in obj)"));
   assert.ok(rules.includes("!('sessionToken' in obj)"));
+  assert.ok(rules.includes('isLegacyOwnerData'));
+});
+
+test('resolveHouseholdRole restores legacy owners and never defaults unknown role to cousin', () => {
+  // Explicit ownerUid
+  assert.equal(resolveHouseholdRole({ ownerUid: 'u-owner', memberIds: ['u-owner', 'u-cousin'] }, 'u-owner'), 'owner');
+  assert.equal(
+    resolveHouseholdRole(
+      { ownerUid: 'u-owner', memberIds: ['u-owner', 'u-cousin'], members: { 'u-cousin': { role: 'cousin' } } },
+      'u-cousin'
+    ),
+    'cousin'
+  );
+  // Legacy Android household missing ownerUid where creator/sole member is owner
+  assert.equal(resolveHouseholdRole({ memberIds: ['u-owner'] }, 'u-owner'), 'owner');
+  assert.equal(resolveHouseholdRole({ createdBy: 'u-owner', memberIds: ['u-owner', 'u-other'] }, 'u-owner'), 'owner');
+  // Unknown/missing role in multi-member doc without ownerUid MUST NOT default to cousin
+  assert.equal(resolveHouseholdRole({ memberIds: ['u1', 'u2'] }, 'u1'), 'unknown');
+  assert.equal(resolveHouseholdRole(null, 'u1'), 'unknown');
 });
 
 test('firebase-config routes GitHub Pages origin to live Cloudflare Worker', () => {

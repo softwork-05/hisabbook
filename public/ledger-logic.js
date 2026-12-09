@@ -57,6 +57,27 @@ export function stripSensitive(obj) {
   return out;
 }
 
+export function resolveHouseholdRole(hh, uid) {
+  if (!hh || !uid) return 'unknown';
+  if (hh.ownerUid && hh.ownerUid === uid) return 'owner';
+
+  const memberRole = String(hh.members?.[uid]?.role || hh.memberRoles?.[uid] || '').toLowerCase();
+  if (!hh.ownerUid) {
+    if (hh.ownerId === uid || hh.createdBy === uid || hh.adminUid === uid) return 'owner';
+    if (memberRole === 'owner' || memberRole === 'admin') return 'owner';
+    if (Array.isArray(hh.memberIds) && hh.memberIds.length === 1 && hh.memberIds[0] === uid) {
+      return 'owner';
+    }
+    return 'unknown';
+  }
+
+  if (memberRole === 'cousin') return 'cousin';
+  if (hh.ownerUid !== uid && Array.isArray(hh.memberIds) && hh.memberIds.includes(uid)) {
+    return 'cousin';
+  }
+  return 'unknown';
+}
+
 export function maskAccount(account) {
   const s = String(account || '').trim();
   if (!s) return '';

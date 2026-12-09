@@ -39,6 +39,7 @@ import {
   DEFAULT_PROVIDERS,
   roundPkr,
   stripSensitive,
+  resolveHouseholdRole,
   maskAccount,
   validateSharePair,
   getOrderedProviders,
@@ -133,14 +134,21 @@ async function sha256Hex(str) {
 
 function applyRoleTheme() {
   const isCousin = state.role === 'cousin';
+  const isOwner = state.role === 'owner';
   document.body.classList.toggle('theme-cousin', isCousin);
-  $('roleBadge').textContent = isCousin ? 'Cousin (Receivable)' : 'Owner (Payable)';
-  $('roleBadge').className = isCousin ? 'badge info' : 'badge ok';
+  $('roleBadge').textContent = isCousin
+    ? 'Cousin (Receivable)'
+    : isOwner
+      ? 'Owner (Payable)'
+      : state.householdId
+        ? 'Role Unverified'
+        : 'Pending Setup';
+  $('roleBadge').className = isCousin ? 'badge info' : isOwner ? 'badge ok' : 'badge warn';
   $('householdSubtitle').textContent = state.household?.name
     ? `${state.household.name} · Shared household ledger`
     : 'Shared household utility ledger';
-  $('openPayModalBtn').hidden = isCousin;
-  $('inviteOwnerControls').hidden = isCousin;
+  $('openPayModalBtn').hidden = !isOwner;
+  $('inviteOwnerControls').hidden = !isOwner;
 }
 
 function switchTab(name) {
@@ -1706,7 +1714,7 @@ function attachHouseholdListeners(hid) {
       }
       const data = snap.data();
       state.household = data;
-      state.role = data.ownerUid === state.user?.uid ? 'owner' : 'cousin';
+      state.role = resolveHouseholdRole(data, state.user?.uid);
       if (state.role === 'owner' && !invUnsub) {
         invUnsub = onSnapshot(
           collection(db, 'households', hid, 'invitations'),
@@ -1805,10 +1813,56 @@ function attachPersonalListeners(user) {
   }
 }
 
+async function repairOwnerHouseholdIfNeeded(user, hhDoc) {
+  const uid = user.uid;
+  const hid = hhDoc.id;
+  const data = hhDoc.data() || {};
+  const needsOwnerUid = !data.ownerUid;
+  const needsMemberEntry = !data.members?.[uid] || data.members[uid].role !== 'owner';
+
+  if (needsOwnerUid || needsMemberEntry) {
+    const backupRef = doc(db, 'users', uid, 'backups', `pre_household_repair_${hid}`);
+    const existingBackup = await getDoc(backupRef);
+    if (!existingBackup.exists()) {
+      await setDoc(backupRef, {
+        createdAt: new Date().toISOString(),
+        householdId: hid,
+        householdSnapshot: stripSensitive(data)
+      });
+    }
+
+    await updateDoc(doc(db, 'households', hid), {
+      ownerUid: uid,
+      [`members.${uid}`]: {
+        uid,
+        email: user.email || data.members?.[uid]?.email || '',
+        displayName: user.displayName || data.members?.[uid]?.displayName || '',
+        photoURL: user.photoURL || data.members?.[uid]?.photoURL || '',
+        role: 'owner',
+        joinedAt: data.members?.[uid]?.joinedAt || new Date().toISOString()
+      },
+      updatedAt: serverTimestamp()
+    });
+  }
+
+  const cfgRef = doc(db, 'households', hid, 'settings', 'config');
+  const cfgSnap = await getDoc(cfgRef);
+  if (!cfgSnap.exists()) {
+    await setDoc(cfgRef, {
+      providers: structuredClone(DEFAULT_PROVIDERS),
+      updatedAt: serverTimestamp()
+    });
+  }
+}
+
 async function resolveUserHousehold(user) {
   const uid = user.uid;
+  const userRef = doc(db, 'users', uid);
+  const userSnap = await getDoc(userRef);
+  const preferredHid = userSnap.exists() ? userSnap.data()?.activeHouseholdId || '' : '';
+
   await setDoc(
-    doc(db, 'users', uid),
+    userRef,
     {
       email: user.email || '',
       emailLower: (user.email || '').toLowerCase(),
@@ -1821,7 +1875,27 @@ async function resolveUserHousehold(user) {
 
   const hhSnap = await getDocs(query(collection(db, 'households'), where('memberIds', 'array-contains', uid)));
   if (!hhSnap.empty) {
-    return hhSnap.docs[0].id;
+    const docs = hhSnap.docs;
+    const ownerDocs = docs.filter((d) => resolveHouseholdRole(d.data(), uid) === 'owner');
+    if (ownerDocs.length > 0) {
+      const chosen =
+        ownerDocs.find((d) => d.id === `hh_${uid}`) ||
+        ownerDocs.find((d) => d.id === preferredHid) ||
+        ownerDocs[0];
+      await repairOwnerHouseholdIfNeeded(user, chosen);
+      if (preferredHid !== chosen.id) {
+        await setDoc(userRef, { activeHouseholdId: chosen.id, updatedAt: serverTimestamp() }, { merge: true });
+      }
+      return chosen.id;
+    }
+
+    const cousinDocs = docs.filter((d) => resolveHouseholdRole(d.data(), uid) === 'cousin');
+    if (cousinDocs.length > 0) {
+      const chosen = cousinDocs.find((d) => d.id === preferredHid) || cousinDocs[0];
+      return chosen.id;
+    }
+
+    return docs[0].id;
   }
 
   // If user has a pending cousin invitation, pause automatic owner household creation until they accept/decline

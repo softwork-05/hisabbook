@@ -65,10 +65,23 @@ service cloud.firestore {
         && request.auth.uid in householdDoc(householdId).data.memberIds;
     }
 
+    function isLegacyOwnerData(data) {
+      return !('ownerUid' in data)
+        && (
+          ('ownerId' in data && data.ownerId == request.auth.uid)
+          || ('createdBy' in data && data.createdBy == request.auth.uid)
+          || ('adminUid' in data && data.adminUid == request.auth.uid)
+          || (data.memberIds is list && data.memberIds.size() == 1 && request.auth.uid in data.memberIds)
+        );
+    }
+
     function isHouseholdOwner(householdId) {
       return isAuthenticated()
         && exists(/databases/$(database)/documents/households/$(householdId))
-        && householdDoc(householdId).data.ownerUid == request.auth.uid;
+        && (
+          householdDoc(householdId).data.ownerUid == request.auth.uid
+          || isLegacyOwnerData(householdDoc(householdId).data)
+        );
     }
 
     function hasPendingInvite(householdId) {
@@ -179,6 +192,12 @@ service cloud.firestore {
         resource.data.ownerUid == request.auth.uid
         && request.resource.data.ownerUid == resource.data.ownerUid
         && request.auth.uid in request.resource.data.memberIds
+        && hasNoForbiddenKeys(request.resource.data)
+      ) || (
+        isLegacyOwnerData(resource.data)
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.auth.uid in request.resource.data.memberIds
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ownerUid', 'members', 'updatedAt'])
         && hasNoForbiddenKeys(request.resource.data)
       ) || isValidCousinJoin(householdId);
       allow delete: if isAuthenticated() && resource.data.ownerUid == request.auth.uid;
