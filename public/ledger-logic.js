@@ -57,13 +57,17 @@ export function stripSensitive(obj) {
   return out;
 }
 
-export function resolveHouseholdRole(hh, uid) {
+export function resolveHouseholdRole(hh, uid, email = '') {
   if (!hh || !uid) return 'unknown';
   if (hh.ownerUid && hh.ownerUid === uid) return 'owner';
 
   const memberRole = String(hh.members?.[uid]?.role || hh.memberRoles?.[uid] || '').toLowerCase();
+  const cleanEmail = String(email || '').trim().toLowerCase();
   if (!hh.ownerUid) {
-    if (hh.ownerId === uid || hh.createdBy === uid || hh.adminUid === uid) return 'owner';
+    if (hh.ownerId === uid || hh.createdBy === uid || hh.createdByUid === uid || hh.adminUid === uid) {
+      return 'owner';
+    }
+    if (cleanEmail && String(hh.ownerEmail || '').trim().toLowerCase() === cleanEmail) return 'owner';
     if (memberRole === 'owner' || memberRole === 'admin') return 'owner';
     if (Array.isArray(hh.memberIds) && hh.memberIds.length === 1 && hh.memberIds[0] === uid) {
       return 'owner';

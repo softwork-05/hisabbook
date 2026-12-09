@@ -70,7 +70,9 @@ service cloud.firestore {
         && (
           ('ownerId' in data && data.ownerId == request.auth.uid)
           || ('createdBy' in data && data.createdBy == request.auth.uid)
+          || ('createdByUid' in data && data.createdByUid == request.auth.uid)
           || ('adminUid' in data && data.adminUid == request.auth.uid)
+          || (isVerifiedEmail() && 'ownerEmail' in data && data.ownerEmail.lower() == callerEmail())
           || (data.memberIds is list && data.memberIds.size() == 1 && request.auth.uid in data.memberIds)
         );
     }
@@ -154,12 +156,26 @@ service cloud.firestore {
       }
     }
 
-    // Pending invite discovery index (readable only by owner or matching verified email)
+    // Per-email invite inbox (path wildcard avoids Firestore static query .lower() failures)
+    match /userInvites/{inviteEmail}/pending/{householdId} {
+      allow read: if isVerifiedEmail() && callerEmail() == inviteEmail;
+      allow create, update: if isAuthenticated()
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.householdId == householdId
+        && request.resource.data.inviteeEmail == inviteEmail
+        && request.resource.data.role == 'cousin'
+        && hasNoForbiddenKeys(request.resource.data);
+      allow delete: if (isVerifiedEmail() && callerEmail() == inviteEmail)
+        || (isAuthenticated() && resource.data.ownerUid == request.auth.uid);
+    }
+
+    // Legacy invite index (get only for non-owners; owners can list their own invites)
     match /householdInvites/{inviteKey} {
-      allow read: if isAuthenticated() && (
+      allow get: if isAuthenticated() && (
         resource.data.ownerUid == request.auth.uid
         || (isVerifiedEmail() && resource.data.inviteeEmail == callerEmail())
       );
+      allow list: if isAuthenticated() && resource.data.ownerUid == request.auth.uid;
       allow create: if isAuthenticated()
         && request.resource.data.ownerUid == request.auth.uid
         && request.resource.data.role == 'cousin'

@@ -1097,7 +1097,7 @@ $('sendInviteBtn').onclick = async () => {
     };
     await Promise.all([
       setDoc(doc(db, 'households', state.householdId, 'invitations', email), payload),
-      setDoc(doc(db, 'householdInvites', `${state.householdId}__${email}`), payload)
+      setDoc(doc(db, 'userInvites', email, 'pending', state.householdId), payload)
     ]);
     $('inviteEmailInput').value = '';
     $('inviteStatus').textContent = `Invitation sent to ${email}. Have them sign in with Google on ${location.origin + location.pathname}.`;
@@ -1111,7 +1111,7 @@ $('sendInviteBtn').onclick = async () => {
 async function cancelInvitation(inv) {
   await Promise.all([
     updateDoc(doc(db, 'households', state.householdId, 'invitations', inv.inviteeEmail), { status: 'revoked' }),
-    updateDoc(doc(db, 'householdInvites', `${state.householdId}__${inv.inviteeEmail}`), { status: 'revoked' }).catch(() => {})
+    deleteDoc(doc(db, 'userInvites', inv.inviteeEmail, 'pending', state.householdId)).catch(() => {})
   ]);
 }
 
@@ -1125,7 +1125,7 @@ async function revokeHouseholdMember(member) {
   if (member.email) {
     const email = member.email.toLowerCase();
     await updateDoc(doc(db, 'households', state.householdId, 'invitations', email), { status: 'revoked' }).catch(() => {});
-    await updateDoc(doc(db, 'householdInvites', `${state.householdId}__${email}`), { status: 'revoked' }).catch(() => {});
+    await deleteDoc(doc(db, 'userInvites', email, 'pending', state.householdId)).catch(() => {});
   }
   $('notice').textContent = `Removed ${member.email || member.displayName} from household.`;
 }
@@ -1162,10 +1162,7 @@ async function acceptHouseholdInvite(inv) {
         acceptedUid: user.uid,
         acceptedAt: serverTimestamp()
       }),
-      updateDoc(doc(db, 'householdInvites', `${hid}__${email}`), {
-        status: 'accepted',
-        acceptedUid: user.uid
-      }).catch(() => {}),
+      deleteDoc(doc(db, 'userInvites', email, 'pending', hid)).catch(() => {}),
       setDoc(
         doc(db, 'users', user.uid),
         { activeHouseholdId: hid, updatedAt: serverTimestamp() },
@@ -1187,7 +1184,7 @@ async function declineHouseholdInvite(inv) {
   if (!email) return;
   await Promise.all([
     updateDoc(doc(db, 'households', inv.householdId, 'invitations', email), { status: 'declined' }),
-    updateDoc(doc(db, 'householdInvites', `${inv.householdId}__${email}`), { status: 'declined' }).catch(() => {})
+    deleteDoc(doc(db, 'userInvites', email, 'pending', inv.householdId)).catch(() => {})
   ]);
   if (!state.householdId && state.user) {
     const remainingPending = state.pendingInvitesForMe.some(
@@ -1714,7 +1711,7 @@ function attachHouseholdListeners(hid) {
       }
       const data = snap.data();
       state.household = data;
-      state.role = resolveHouseholdRole(data, state.user?.uid);
+      state.role = resolveHouseholdRole(data, state.user?.uid, state.user?.email);
       if (state.role === 'owner' && !invUnsub) {
         invUnsub = onSnapshot(
           collection(db, 'households', hid, 'invitations'),
@@ -1800,14 +1797,14 @@ function attachPersonalListeners(user) {
 
   if (user.email && user.emailVerified) {
     const emailInvUnsub = onSnapshot(
-      query(collection(db, 'householdInvites'), where('inviteeEmail', '==', user.email.toLowerCase())),
+      collection(db, 'userInvites', user.email.toLowerCase(), 'pending'),
       (snap) => {
         const list = [];
         snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
         state.pendingInvitesForMe = list;
         renderInviteBanner();
       },
-      () => {}
+      (err) => console.warn('Invite listener:', err?.code || err?.message)
     );
     state.personalUnsubs.push(emailInvUnsub);
   }
@@ -1876,7 +1873,7 @@ async function resolveUserHousehold(user) {
   const hhSnap = await getDocs(query(collection(db, 'households'), where('memberIds', 'array-contains', uid)));
   if (!hhSnap.empty) {
     const docs = hhSnap.docs;
-    const ownerDocs = docs.filter((d) => resolveHouseholdRole(d.data(), uid) === 'owner');
+    const ownerDocs = docs.filter((d) => resolveHouseholdRole(d.data(), uid, user.email) === 'owner');
     if (ownerDocs.length > 0) {
       const chosen =
         ownerDocs.find((d) => d.id === `hh_${uid}`) ||
@@ -1889,7 +1886,7 @@ async function resolveUserHousehold(user) {
       return chosen.id;
     }
 
-    const cousinDocs = docs.filter((d) => resolveHouseholdRole(d.data(), uid) === 'cousin');
+    const cousinDocs = docs.filter((d) => resolveHouseholdRole(d.data(), uid, user.email) === 'cousin');
     if (cousinDocs.length > 0) {
       const chosen = cousinDocs.find((d) => d.id === preferredHid) || cousinDocs[0];
       return chosen.id;
@@ -1901,7 +1898,7 @@ async function resolveUserHousehold(user) {
   // If user has a pending cousin invitation, pause automatic owner household creation until they accept/decline
   if (user.email && user.emailVerified) {
     const invSnap = await getDocs(
-      query(collection(db, 'householdInvites'), where('inviteeEmail', '==', user.email.toLowerCase()))
+      collection(db, 'userInvites', user.email.toLowerCase(), 'pending')
     );
     const hasPending = invSnap.docs.some((d) => d.data()?.status === 'pending');
     if (hasPending) {
@@ -1910,6 +1907,28 @@ async function resolveUserHousehold(user) {
   }
 
   return backupAndBootstrapOwnerHousehold(user);
+}
+
+async function initializeUserHousehold(user, attempt = 1) {
+  setSyncStatus('Connecting household…');
+  try {
+    const hid = await resolveUserHousehold(user);
+    state.householdId = hid;
+    if (hid) {
+      attachHouseholdListeners(hid);
+    } else {
+      setSyncStatus('Pending invitation');
+      renderAll();
+    }
+  } catch (err) {
+    if (attempt < 2 && /unavailable|network|deadline/i.test(err?.code || err?.message || '')) {
+      await new Promise((r) => setTimeout(r, 800));
+      return initializeUserHousehold(user, attempt + 1);
+    }
+    setSyncStatus(`Sync error: ${err.message}`, true);
+    $('notice').textContent = `Firestore setup failed: ${err.message}. Sign out and sign back in or refresh to retry.`;
+    renderAll();
+  }
 }
 
 window.addEventListener('beforeinstallprompt', (e) => {
@@ -1990,21 +2009,8 @@ onAuthStateChanged(auth, async (user) => {
     $('userAvatar').hidden = true;
   }
 
-  setSyncStatus('Connecting household…');
   attachPersonalListeners(user);
-  try {
-    const hid = await resolveUserHousehold(user);
-    state.householdId = hid;
-    if (hid) {
-      attachHouseholdListeners(hid);
-    } else {
-      setSyncStatus('Pending invitation');
-      renderAll();
-    }
-  } catch (err) {
-    setSyncStatus(`Sync error: ${err.message}`, true);
-    $('notice').textContent = `Firestore setup failed: ${err.message}`;
-  }
+  await initializeUserHousehold(user);
 });
 
 if ('serviceWorker' in navigator) {
