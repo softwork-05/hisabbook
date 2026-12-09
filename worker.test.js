@@ -10,7 +10,8 @@ import {
   computeHouseholdMonthSummary,
   validateNewReimbursement,
   stripSensitive,
-  resolveHouseholdRole
+  resolveHouseholdRole,
+  buildOwnerViewerSummary
 } from './public/ledger-logic.js';
 import worker, {
   createWorker,
@@ -21,6 +22,8 @@ import worker, {
   parseIescoBillHtml,
   parseIescoBillText,
   parseSngplBillHtml,
+  parseSngplBillText,
+  parseSngplBillDetails,
   inspectSanitizedIescoHtml
 } from './worker.js';
 
@@ -78,19 +81,55 @@ async function signTestJwt({
 
 const VALID_TOKEN = await signTestJwt();
 
-function withJwkMock(mockFetch) {
+function defaultHouseholdFirestoreDoc(uid = 'user-uid-1') {
+  return {
+    fields: {
+      ownerUid: { stringValue: uid },
+      memberIds: { arrayValue: { values: [{ stringValue: uid }] } },
+      members: {
+        mapValue: {
+          fields: {
+            [uid]: {
+              mapValue: {
+                fields: {
+                  uid: { stringValue: uid },
+                  role: { stringValue: 'owner' }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  };
+}
+
+function withJwkMock(mockFetch, firestoreHandler = null) {
   return async (url, init) => {
-    if (String(url).includes('securetoken@system.gserviceaccount.com')) {
+    const sUrl = String(url);
+    if (sUrl.includes('securetoken@system.gserviceaccount.com')) {
       return Response.json(
         { keys: [TEST_JWK] },
         { headers: { 'cache-control': 'public, max-age=3600' } }
       );
+    }
+    if (sUrl.includes('firestore.googleapis.com/v1/projects/')) {
+      if (firestoreHandler) return firestoreHandler(sUrl, init);
+      return Response.json(defaultHouseholdFirestoreDoc('user-uid-1'));
     }
     return mockFetch(url, init);
   };
 }
 
 function authedPost(bodyObj, token = VALID_TOKEN, extraHeaders = {}) {
+  const payload =
+    typeof bodyObj === 'string'
+      ? bodyObj
+      : JSON.stringify(
+          'householdId' in bodyObj || Object.keys(bodyObj).length === 0
+            ? bodyObj
+            : { householdId: 'hh_user-uid-1', ...bodyObj }
+        );
   return new Request('https://example.com/api/fetch', {
     method: 'POST',
     headers: {
@@ -98,7 +137,7 @@ function authedPost(bodyObj, token = VALID_TOKEN, extraHeaders = {}) {
       Authorization: `Bearer ${token}`,
       ...extraHeaders
     },
-    body: typeof bodyObj === 'string' ? bodyObj : JSON.stringify(bodyObj)
+    body: payload
   });
 }
 
@@ -834,35 +873,231 @@ test('two-user household share split, confirmation gating, partial payments, and
   assert.equal(janSummary.ownerShareTotal, 250); // Only Security Fund counts, not duplicate IESCO
 });
 
-test('firestore.rules enforces household membership, non-escalation, 100% splits, and confirmation separation', () => {
+test('Cloudflare Worker enforces server-side Owner/Cousin household authorization and blocks Father and non-members', async () => {
+  let upstreamCalled = false;
+  const fatherJwt = await signTestJwt({ sub: 'uid-father' });
+  const cousinJwt = await signTestJwt({ sub: 'uid-cousin' });
+  const strangerJwt = await signTestJwt({ sub: 'uid-stranger' });
+
+  const wBlocked = createWorker({
+    fetch: withJwkMock(
+      async () => {
+        upstreamCalled = true;
+        return Response.json({ success: true, bill: { sessionCode: 'Dec-2026', currentAmount: '1000' } });
+      },
+      async () => new Response(JSON.stringify({ error: { status: 'PERMISSION_DENIED' } }), { status: 403 })
+    )
+  });
+
+  // 1. Missing householdId rejected before reaching upstream
+  const noHid = await wBlocked.fetch(
+    authedPost({ householdId: '', provider: 'rwasa', account: 'A123', month: '2026-12' }),
+    {}
+  );
+  assert.equal(noHid.status, 400);
+  assert.equal(upstreamCalled, false);
+
+  // 2. Father bypassing frontend -> Firestore denies household doc -> Worker rejects 403
+  const fatherRes = await wBlocked.fetch(
+    authedPost({ householdId: 'hh_uid-owner', provider: 'rwasa', account: 'A123', month: '2026-12' }, fatherJwt),
+    {}
+  );
+  assert.equal(fatherRes.status, 403);
+  assert.equal(upstreamCalled, false);
+
+  // 3. Even if a doc somehow returned role='father' or non-member, Worker still blocks 403
+  const wRoleMismatch = createWorker({
+    fetch: withJwkMock(
+      async () => {
+        upstreamCalled = true;
+        return Response.json({ success: true, bill: { sessionCode: 'Dec-2026', currentAmount: '1000' } });
+      },
+      async () =>
+        Response.json({
+          fields: {
+            ownerUid: { stringValue: 'uid-owner' },
+            memberIds: { arrayValue: { values: [{ stringValue: 'uid-owner' }, { stringValue: 'uid-cousin' }] } },
+            viewerIds: { arrayValue: { values: [{ stringValue: 'uid-father' }] } },
+            members: {
+              mapValue: {
+                fields: {
+                  'uid-father': { mapValue: { fields: { role: { stringValue: 'father' } } } },
+                  'uid-cousin': { mapValue: { fields: { role: { stringValue: 'cousin' } } } }
+                }
+              }
+            }
+          }
+        })
+    )
+  });
+
+  const fatherRoleRes = await wRoleMismatch.fetch(
+    authedPost({ householdId: 'hh_uid-owner', provider: 'rwasa', account: 'A123', month: '2026-12' }, fatherJwt),
+    {}
+  );
+  assert.equal(fatherRoleRes.status, 403);
+  assert.equal(upstreamCalled, false);
+
+  const strangerRes = await wRoleMismatch.fetch(
+    authedPost({ householdId: 'hh_uid-owner', provider: 'rwasa', account: 'A123', month: '2026-12' }, strangerJwt),
+    {}
+  );
+  assert.equal(strangerRes.status, 403);
+  assert.equal(upstreamCalled, false);
+
+  // 4. Verified Cousin IS authorized to fetch utility bills
+  const cousinRes = await wRoleMismatch.fetch(
+    authedPost({ householdId: 'hh_uid-owner', provider: 'rwasa', account: 'A123', month: '2026-12' }, cousinJwt),
+    {}
+  );
+  assert.equal(cousinRes.status, 200);
+  assert.equal(upstreamCalled, true);
+});
+
+test('firestore.rules enforces household membership, Father viewerAccess isolation, strict hasOnly allowlists, non-escalation, and 100% splits', () => {
   const rules = fs.readFileSync(new URL('./firestore.rules', import.meta.url), 'utf8');
   assert.ok(rules.includes('request.auth.uid in householdDoc(householdId).data.memberIds'));
-  assert.ok(rules.includes("request.resource.data.members[request.auth.uid].role == 'cousin'"));
+  assert.ok(rules.includes('function isHouseholdViewer(householdId)'));
+  assert.ok(rules.includes('function isValidFatherJoin(householdId, viewerUid)'));
+  assert.ok(rules.includes('function onlySelfMemberMapChanged(expectedRole)'));
+  assert.ok(rules.includes('match /viewerAccess/{viewerUid}'));
+  assert.ok(rules.includes('match /viewerSummaries/{monthId}'));
+  assert.ok(rules.includes('validViewerSummary(request.resource.data, monthId)'));
+  assert.ok(rules.includes('data.keys().hasOnly(['));
+  assert.ok(rules.includes('item.keys().hasOnly(['));
   assert.ok(rules.includes('entry.ownerShare + entry.cousinShare == 100'));
   assert.ok(rules.includes('resource.data.paidByUid != request.auth.uid'));
   assert.ok(rules.includes("match /personalExpenses/{expenseId}"));
   assert.ok(rules.includes("!('password' in obj)"));
   assert.ok(rules.includes("!('sessionToken' in obj)"));
-  assert.ok(rules.includes('isLegacyOwnerData'));
+  assert.ok(rules.includes('hasExplicitLegacyOwner'));
   assert.ok(!/allow\s+read\s*,\s*create\s*:[^;]*request\.resource/.test(rules));
 });
 
-test('resolveHouseholdRole restores legacy owners and never defaults unknown role to cousin', () => {
+test('resolveHouseholdRole restores legacy owners, prevents conflicting sole-member claims, supports viewerAccess, and never defaults unknown role', () => {
   // Explicit ownerUid
   assert.equal(resolveHouseholdRole({ ownerUid: 'u-owner', memberIds: ['u-owner', 'u-cousin'] }, 'u-owner'), 'owner');
   assert.equal(
     resolveHouseholdRole(
-      { ownerUid: 'u-owner', memberIds: ['u-owner', 'u-cousin'], members: { 'u-cousin': { role: 'cousin' } } },
+      {
+        ownerUid: 'u-owner',
+        memberIds: ['u-owner', 'u-cousin'],
+        members: { 'u-cousin': { role: 'cousin' } }
+      },
       'u-cousin'
     ),
     'cousin'
   );
+  // Isolated viewerAccess document resolves to 'father'
+  assert.equal(
+    resolveHouseholdRole(
+      { householdId: 'hh_u-owner', viewerUid: 'u-father', role: 'father', status: 'active' },
+      'u-father'
+    ),
+    'father'
+  );
+  // Revoked / missing viewerAccess loses access immediately
+  assert.equal(
+    resolveHouseholdRole(
+      { ownerUid: 'u-owner', memberIds: ['u-owner', 'u-cousin'], viewerIds: [], members: {} },
+      'u-father'
+    ),
+    'unknown'
+  );
   // Legacy Android household missing ownerUid where creator/sole member is owner
   assert.equal(resolveHouseholdRole({ memberIds: ['u-owner'] }, 'u-owner'), 'owner');
   assert.equal(resolveHouseholdRole({ createdBy: 'u-owner', memberIds: ['u-owner', 'u-other'] }, 'u-owner'), 'owner');
+  // Conflicting explicit createdBy blocks stranger from claiming ownership via sole memberIds
+  assert.equal(resolveHouseholdRole({ createdBy: 'u-owner', memberIds: ['u-stranger'] }, 'u-stranger'), 'unknown');
   // Unknown/missing role in multi-member doc without ownerUid MUST NOT default to cousin
   assert.equal(resolveHouseholdRole({ memberIds: ['u1', 'u2'] }, 'u1'), 'unknown');
   assert.equal(resolveHouseholdRole(null, 'u1'), 'unknown');
+});
+
+test('buildOwnerViewerSummary computes Owner-only shares, partial missing totals, duplicates, and strips payment/account data', () => {
+  const customProviders = {
+    iesco: { ...DEFAULT_PROVIDERS.iesco, account: '14141414141414', ownerShare: 100, cousinShare: 0 },
+    sngpl: { ...DEFAULT_PROVIDERS.sngpl, account: '10000000001', ownerShare: 40, cousinShare: 60 },
+    nayatel: { ...DEFAULT_PROVIDERS.nayatel, account: 'secret@nayatel', ntlno: '9988', ownerShare: 50, cousinShare: 50 },
+    rwasa: { ...DEFAULT_PROVIDERS.rwasa, account: 'A123456', ownerShare: 50, cousinShare: 50 },
+    security: { ...DEFAULT_PROVIDERS.security, fixed: 500, ownerShare: 50, cousinShare: 50 }
+  };
+
+  // Partial month: IESCO (100%) + SNGPL (40%) + default Security Fund (50% of 500 = 250); Nayatel & RWASA pending
+  const partialRaw = {
+    iesco: {
+      account: '14141414141414',
+      amount: 3621,
+      invoiceMonth: '2026-11',
+      due: '2026-12-04',
+      paymentStatus: 'Unpaid',
+      invoiceNo: 'INV-1'
+    },
+    sngpl: {
+      account: '10000000001',
+      amount: 2000,
+      invoiceMonth: '2026-12',
+      due: '2026-12-18',
+      paymentStatus: 'Paid'
+    }
+  };
+
+  const vsPartial = buildOwnerViewerSummary('2026-12', partialRaw, customProviders, {});
+  assert.equal(vsPartial.month, '2026-12');
+  assert.equal(vsPartial.complete, false);
+  assert.equal(vsPartial.recordedBillCount, 3);
+  assert.equal(vsPartial.pendingBillCount, 2);
+  assert.deepEqual(vsPartial.missingProviders, ['nayatel', 'rwasa']);
+  assert.equal(vsPartial.items.iesco.ownerShare, 100);
+  assert.equal(vsPartial.items.iesco.ownerShareAmount, 3621);
+  assert.equal(vsPartial.items.iesco.invoiceMonth, '2026-11');
+  assert.equal(vsPartial.items.sngpl.ownerShare, 40);
+  assert.equal(vsPartial.items.sngpl.ownerShareAmount, 800);
+  assert.equal(vsPartial.items.security.ownerShareAmount, 250);
+  // Missing bills remain null (never 0) and available=false
+  assert.equal(vsPartial.items.nayatel.available, false);
+  assert.equal(vsPartial.items.nayatel.ownerShareAmount, null);
+  assert.equal(vsPartial.items.rwasa.available, false);
+  assert.equal(vsPartial.items.rwasa.ownerShareAmount, null);
+  // Total = 3621 + 800 + 250 = 4671
+  assert.equal(vsPartial.ownerShareTotal, 4671);
+
+  // Security & privacy guarantee: ZERO full bill amounts, accounts, cousin shares, or payment status fields
+  const serialized = JSON.stringify(vsPartial);
+  assert.equal(serialized.includes('14141414141414'), false);
+  assert.equal(serialized.includes('10000000001'), false);
+  assert.equal(serialized.includes('secret@nayatel'), false);
+  assert.equal(serialized.includes('cousinShare'), false);
+  assert.equal(serialized.includes('providerPaymentStatus'), false);
+  assert.equal(serialized.includes('confirmedPaid'), false);
+  assert.equal(serialized.includes('remainingOwed'), false);
+  assert.equal(serialized.includes('INV-1'), false);
+  assert.equal('amount' in vsPartial.items.sngpl, false);
+
+  // Payment independence: full household summary after confirmed payment changes remainingOwedByOwner, NOT Father's summary
+  const fullSummaryAfterConfirm = computeHouseholdMonthSummary(
+    '2026-12',
+    normalizeMonthBills('2026-12', partialRaw, customProviders, {}),
+    [{ month: '2026-12', billId: 'monthly_all', amount: 4671, status: 'confirmed' }],
+    customProviders
+  );
+  assert.equal(fullSummaryAfterConfirm.remainingOwedByOwner, 0);
+  const vsUnchanged = buildOwnerViewerSummary('2026-12', partialRaw, customProviders, {});
+  assert.equal(vsUnchanged.ownerShareTotal, 4671);
+
+  // Duplicate invoice across months is excluded from Father's total
+  const decNormalized = normalizeMonthBills('2026-12', partialRaw, customProviders, {});
+  const janVs = buildOwnerViewerSummary(
+    '2027-01',
+    { iesco: { account: '14141414141414', amount: 3621, invoiceMonth: '2026-11', due: '2026-12-04', invoiceNo: 'INV-1' } },
+    customProviders,
+    { '2026-12': { bills: decNormalized } }
+  );
+  assert.equal(janVs.duplicateCount, 1);
+  assert.equal(janVs.items.iesco.isDuplicate, true);
+  assert.equal(janVs.items.iesco.available, false);
+  assert.equal(janVs.items.iesco.ownerShareAmount, null);
+  assert.equal(janVs.ownerShareTotal, 250); // Only Security Fund
 });
 
 test('firebase-config routes GitHub Pages origin to live Cloudflare Worker', () => {
@@ -877,3 +1112,181 @@ test('firebase-config routes GitHub Pages origin to live Cloudflare Worker', () 
     globalThis.location = prev;
   }
 });
+
+test('SNGPL Nov 2026 parser extracts Rs. 6,000 payable within due date, Rs. 2,400 owner share, and due 2026-12-08 without LPS', async () => {
+  // 1. HTML table with inline "Due Date: 08-12-2026" and Current Bill 5,994.40 vs Payable Within Due Date 6,000
+  const novTableHtml = `
+    <table>
+      <tr><td>BILLING MONTH: NOV-2026</td><td>Due Date: 08-12-2026</td></tr>
+      <tr><td>Current Bill</td><td>5,994.40</td></tr>
+      <tr><td>Arrears</td><td>0</td></tr>
+      <tr><td>Payable Within Due Date</td><td>6,000</td></tr>
+      <tr><td>Late Payment Surcharge</td><td>600</td></tr>
+      <tr><td>Payable After Due Date</td><td>6,600</td></tr>
+    </table>
+  `;
+  const detailsHtml = parseSngplBillDetails(novTableHtml);
+  assert.equal(detailsHtml.amount, 6000);
+  assert.equal(detailsHtml.due, '2026-12-08');
+  assert.equal(detailsHtml.billMonth, '2026-11');
+  assert.equal(detailsHtml.currentBill, 5994.4);
+  assert.equal(detailsHtml.arrears, 0);
+  assert.equal(detailsHtml.payableWithinDueDate, 6000);
+  assert.equal(detailsHtml.payableAfterDueDate, 6600);
+  assert.equal(detailsHtml.latePaymentSurcharge, 600);
+  assert.deepEqual(parseSngplBillHtml(novTableHtml), {
+    amount: 6000,
+    due: '2026-12-08',
+    billMonth: '2026-11'
+  });
+
+  // 2. Stacked vertical SNGPL layout (rendered innerText without HTML table tags)
+  const novStackedText = `
+    SUI NORTHERN GAS PIPELINES LIMITED
+    Billing Month
+    NOV 2026
+    Current Gas Charges
+    5,994.40
+    Due Date
+    Payable Within Due Date
+    Payable After Due Date
+    08-12-2026
+    6,000
+    6,600
+  `;
+  const detailsText = parseSngplBillDetails(novStackedText);
+  assert.equal(detailsText.amount, 6000);
+  assert.equal(detailsText.due, '2026-12-08');
+  assert.equal(detailsText.billMonth, '2026-11');
+  assert.equal(detailsText.currentBill, 5994.4);
+  assert.equal(detailsText.payableWithinDueDate, 6000);
+  assert.equal(detailsText.payableAfterDueDate, 6600);
+  assert.equal(detailsText.latePaymentSurcharge, 600);
+  assert.deepEqual(parseSngplBillText(novStackedText), {
+    amount: 6000,
+    due: '2026-12-08',
+    billMonth: '2026-11'
+  });
+
+  // 3. Previously accounted arrears included in Payable Within Due Date are excluded once
+  const novWithArrearsHtml = `
+    <table>
+      <tr><td>BILLING MONTH</td><td>DUE DATE</td></tr>
+      <tr><td>NOV-2026</td><td>08-12-2026</td></tr>
+      <tr><td>Current Bill</td><td>5,994.40</td></tr>
+      <tr><td>Arrears</td><td>1,200</td></tr>
+      <tr><td>Payable Within Due Date</td><td>7,200</td></tr>
+      <tr><td>Payable After Due Date</td><td>7,800</td></tr>
+    </table>
+  `;
+  const detailsWithArrears = parseSngplBillDetails(novWithArrearsHtml);
+  assert.equal(detailsWithArrears.arrears, 1200);
+  assert.equal(detailsWithArrears.payableWithinDueDate, 7200);
+  assert.equal(detailsWithArrears.amount, 6000);
+  assert.equal(detailsWithArrears.due, '2026-12-08');
+
+  // 4. Worker /api/fetch after due date (2026-12-09) never adds late payment surcharge (6,600)
+  const tokenPastDue = await signTestJwt({ nowMs: Date.parse('2026-12-09T12:00:00Z') });
+  const wAfterDue = createWorker({
+    now: () => new Date('2026-12-09T12:00:00Z'),
+    fetch: withJwkMock(async (url) => {
+      if (url.includes('login.jsp?mdids=85')) {
+        return new Response('<form></form>', { status: 200, headers: { 'set-cookie': 'JSESSIONID=j9; path=/' } });
+      }
+      if (url.includes('captcha-image.jpg')) {
+        return new Response(new Uint8Array([255, 216, 255]), { status: 200, headers: { 'content-type': 'image/jpeg' } });
+      }
+      if (url.endsWith('/viewbill')) {
+        return new Response(novTableHtml, { status: 200 });
+      }
+      throw new Error('Unexpected URL ' + url);
+    })
+  });
+  const initOut = await (
+    await wAfterDue.fetch(
+      authedPost({ provider: 'sngpl', account: '10000000001', month: '2026-12', allowLatest: true }, tokenPastDue),
+      {}
+    )
+  ).json();
+  const fetchRes = await wAfterDue.fetch(
+    authedPost(
+      {
+        provider: 'sngpl',
+        account: '10000000001',
+        month: '2026-12',
+        allowLatest: true,
+        sessionToken: initOut.sessionToken,
+        captcha: 'CAP99'
+      },
+      tokenPastDue
+    ),
+    {}
+  );
+  assert.equal(fetchRes.status, 200);
+  const fetchBody = await fetchRes.json();
+  assert.equal(fetchBody.ok, true);
+  assert.equal(fetchBody.amount, 6000);
+  assert.equal(fetchBody.due, '2026-12-08');
+  assert.equal(fetchBody.invoiceMonth, '2026-11');
+  assert.equal(fetchBody.month, '2026-12');
+  assert.deepEqual(fetchBody.breakdown, {
+    currentBill: 5994.4,
+    arrears: 0,
+    payableWithinDueDate: 6000,
+    payableAfterDueDate: 6600,
+    latePaymentSurcharge: 600
+  });
+
+  // 5. Ledger recalculation preserves confirmed reimbursements & updates Father viewer summary to Rs. 2,400
+  const confirmedReimbursements = [
+    {
+      id: 'pay-prev-sngpl',
+      month: '2026-12',
+      billId: 'sngpl',
+      amount: 2397.76, // 40% of previously fetched 5,994.40
+      paidByUid: 'owner-1',
+      status: 'confirmed',
+      clientNonce: 'n-sngpl-1'
+    }
+  ];
+  const correctedBills = normalizeMonthBills(
+    '2026-12',
+    {
+      sngpl: {
+        account: '10000000001',
+        amount: fetchBody.amount,
+        invoiceMonth: fetchBody.invoiceMonth,
+        due: fetchBody.due
+      }
+    },
+    DEFAULT_PROVIDERS,
+    {}
+  );
+  assert.equal(correctedBills.sngpl.ownerShareAmount, 2400);
+  assert.equal(correctedBills.sngpl.cousinShareAmount, 3600);
+  assert.equal(correctedBills.sngpl.due, '2026-12-08');
+  assert.equal(correctedBills.sngpl.invoiceMonth, '2026-11');
+
+  const correctedSummary = computeHouseholdMonthSummary(
+    '2026-12',
+    correctedBills,
+    confirmedReimbursements,
+    DEFAULT_PROVIDERS
+  );
+  // Owner share = 2400 (SNGPL 40%) + 250 (Security Fund 50%) = 2650; prior confirmed 2397.76 preserved -> 252.24 remaining
+  assert.equal(correctedSummary.ownerShareTotal, 2650);
+  assert.equal(correctedSummary.confirmedPaidTotal, 2397.76);
+  assert.equal(correctedSummary.billStatus.sngpl.confirmedPaid, 2397.76);
+  assert.equal(correctedSummary.billStatus.sngpl.remainingShare, 2.24);
+  assert.equal(correctedSummary.billStatus.sngpl.status, 'partial');
+  assert.equal(correctedSummary.remainingOwedByOwner, 252.24);
+
+  const correctedViewerSummary = buildOwnerViewerSummary('2026-12', correctedBills, DEFAULT_PROVIDERS, {});
+  assert.equal(correctedViewerSummary.items.sngpl.ownerShare, 40);
+  assert.equal(correctedViewerSummary.items.sngpl.ownerShareAmount, 2400);
+  assert.equal(correctedViewerSummary.items.sngpl.due, '2026-12-08');
+  assert.equal(correctedViewerSummary.items.sngpl.invoiceMonth, '2026-11');
+  assert.equal(correctedViewerSummary.ownerShareTotal, 2650);
+  assert.equal(JSON.stringify(correctedViewerSummary).includes('2397.76'), false);
+});
+

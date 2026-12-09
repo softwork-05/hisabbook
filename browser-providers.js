@@ -1,6 +1,12 @@
-// Stripped for Node.js runtime: @cloudflare/puppeteer is only used in Cloudflare Browser Rendering
-// import puppeteer from '@cloudflare/puppeteer';
-const puppeteer = null;
+let cachedPuppeteerPromise = null;
+
+async function resolvePuppeteerClient(client) {
+  if (client) return client;
+  if (!cachedPuppeteerPromise) {
+    cachedPuppeteerPromise = import('@cloudflare/puppeteer').then((mod) => mod.default || mod);
+  }
+  return cachedPuppeteerPromise;
+}
 
 const DESKTOP_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -36,10 +42,11 @@ async function screenshotElementDataUrl(page, selector) {
   return `data:image/png;base64,${base64}`;
 }
 
-export async function closeBrowserSession(env, sessionId, client = puppeteer) {
+export async function closeBrowserSession(env, sessionId, client = null) {
   if (!env?.MYBROWSER || !sessionId) return;
   try {
-    const browser = await client.connect(env.MYBROWSER, sessionId);
+    const pup = await resolvePuppeteerClient(client);
+    const browser = await pup.connect(env.MYBROWSER, sessionId);
     await browser.close();
   } catch {
     // Session may already be closed or expired
@@ -49,10 +56,11 @@ export async function closeBrowserSession(env, sessionId, client = puppeteer) {
 export async function initBrowserCaptchaSession({
   provider,
   env,
-  client = puppeteer,
+  client = null,
   encodeSession
 }) {
-  const browser = await client.launch(env.MYBROWSER, { keep_alive: 300_000 });
+  const pup = await resolvePuppeteerClient(client);
+  const browser = await pup.launch(env.MYBROWSER, { keep_alive: 300_000 });
   try {
     const sessionId = browser.sessionId();
     const page = await getActivePage(browser);
@@ -115,14 +123,15 @@ export async function refreshBrowserCaptchaSession({
   provider,
   sessionId,
   env,
-  client = puppeteer,
+  client = null,
   encodeSession
 }) {
+  const pup = await resolvePuppeteerClient(client);
   let browser;
   try {
-    browser = await client.connect(env.MYBROWSER, sessionId);
+    browser = await pup.connect(env.MYBROWSER, sessionId);
   } catch {
-    return initBrowserCaptchaSession({ provider, env, client, encodeSession });
+    return initBrowserCaptchaSession({ provider, env, client: pup, encodeSession });
   }
 
   try {
@@ -198,18 +207,19 @@ export async function verifyIescoInBrowser({
   sessionId,
   captcha,
   env,
-  client = puppeteer,
+  client = null,
   encodeSession,
   parseIescoBillText,
   parseIescoBillHtml
 }) {
+  const pup = await resolvePuppeteerClient(client);
   let browser;
   try {
-    browser = await client.connect(env.MYBROWSER, sessionId);
+    browser = await pup.connect(env.MYBROWSER, sessionId);
   } catch {
     return {
       status: 200,
-      body: await initBrowserCaptchaSession({ provider: 'iesco', env, client, encodeSession }).then((r) => ({
+      body: await initBrowserCaptchaSession({ provider: 'iesco', env, client: pup, encodeSession }).then((r) => ({
         ...r,
         retry: true,
         message: 'Browser session expired. Please enter the new CAPTCHA.'
@@ -436,18 +446,20 @@ export async function verifySngplInBrowser({
   sessionId,
   captcha,
   env,
-  client = puppeteer,
+  client = null,
   encodeSession,
   parseSngplBillText,
-  parseSngplBillHtml
+  parseSngplBillHtml,
+  parseSngplBillDetails
 }) {
+  const pup = await resolvePuppeteerClient(client);
   let browser;
   try {
-    browser = await client.connect(env.MYBROWSER, sessionId);
+    browser = await pup.connect(env.MYBROWSER, sessionId);
   } catch {
     return {
       status: 200,
-      body: await initBrowserCaptchaSession({ provider: 'sngpl', env, client, encodeSession }).then((r) => ({
+      body: await initBrowserCaptchaSession({ provider: 'sngpl', env, client: pup, encodeSession }).then((r) => ({
         ...r,
         retry: true,
         message: 'Browser session expired. Please enter the new CAPTCHA.'
@@ -563,8 +575,15 @@ export async function verifySngplInBrowser({
       }
     }
 
-    const parsedText = renderedText ? parseSngplBillText(renderedText) : { amount: null, due: '', billMonth: '' };
-    const parsedHtml = renderedHtml ? parseSngplBillHtml(renderedHtml) : { amount: null, due: '', billMonth: '' };
+    const parseDetails =
+      typeof parseSngplBillDetails === 'function'
+        ? parseSngplBillDetails
+        : (src) =>
+            /<[a-z][\s\S]*>/i.test(String(src || ''))
+              ? parseSngplBillHtml(src)
+              : parseSngplBillText(src);
+    const parsedText = renderedText ? parseDetails(renderedText) : { amount: null, due: '', billMonth: '' };
+    const parsedHtml = renderedHtml ? parseDetails(renderedHtml) : { amount: null, due: '', billMonth: '' };
     const amount = parsedText.amount ?? parsedHtml.amount;
     const billMonth = parsedText.billMonth || parsedHtml.billMonth;
     const due = parsedText.due || parsedHtml.due;
@@ -601,6 +620,7 @@ export async function verifySngplInBrowser({
       };
     }
 
+    const breakdownSource = parsedText.amount !== null ? parsedText : parsedHtml;
     return {
       status: 200,
       body: {
@@ -611,6 +631,13 @@ export async function verifySngplInBrowser({
         amount,
         due,
         paymentStatus: '',
+        breakdown: {
+          currentBill: breakdownSource.currentBill ?? parsedHtml.currentBill ?? null,
+          arrears: breakdownSource.arrears ?? parsedHtml.arrears ?? 0,
+          payableWithinDueDate: breakdownSource.payableWithinDueDate ?? parsedHtml.payableWithinDueDate ?? null,
+          payableAfterDueDate: breakdownSource.payableAfterDueDate ?? parsedHtml.payableAfterDueDate ?? null,
+          latePaymentSurcharge: breakdownSource.latePaymentSurcharge ?? parsedHtml.latePaymentSurcharge ?? null
+        },
         source: 'SNGPL Official Bill (Browser Rendered)'
       }
     };

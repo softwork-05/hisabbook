@@ -224,7 +224,129 @@ async function verifyFirebaseIdToken(token, env, fetcher, nowFn) {
     return { ok: false, message: 'Failed to verify Firebase token signature' };
   }
 
-  return { ok: true, uid: payload.sub, email: typeof payload.email === 'string' ? payload.email : '' };
+  return {
+    ok: true,
+    uid: payload.sub,
+    email: typeof payload.email === 'string' ? payload.email : '',
+    idToken: token.trim()
+  };
+}
+
+function decodeFirestoreValue(val) {
+  if (!val || typeof val !== 'object') return undefined;
+  if ('stringValue' in val) return val.stringValue;
+  if ('booleanValue' in val) return Boolean(val.booleanValue);
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('nullValue' in val) return null;
+  if ('timestampValue' in val) return val.timestampValue;
+  if ('arrayValue' in val) {
+    const arr = Array.isArray(val.arrayValue?.values) ? val.arrayValue.values : [];
+    return arr.map(decodeFirestoreValue);
+  }
+  if ('mapValue' in val) {
+    return decodeFirestoreFields(val.mapValue?.fields || {});
+  }
+  return undefined;
+}
+
+function decodeFirestoreFields(fields = {}) {
+  const out = {};
+  for (const [k, v] of Object.entries(fields || {})) {
+    out[k] = decodeFirestoreValue(v);
+  }
+  return out;
+}
+
+export function isAuthorizedFinancialHouseholdMember(hh, uid, email = '') {
+  if (!hh || typeof hh !== 'object' || !uid) return false;
+  const memberRole = String(hh.members?.[uid]?.role || hh.memberRoles?.[uid] || '').toLowerCase();
+  const isViewer = Array.isArray(hh.viewerIds) && hh.viewerIds.includes(uid);
+  if (memberRole === 'father' || isViewer) return false;
+
+  if (hh.ownerUid && hh.ownerUid === uid) return true;
+
+  const isMember = Array.isArray(hh.memberIds) && hh.memberIds.includes(uid);
+  if (hh.ownerUid) {
+    return isMember && (!memberRole || memberRole === 'owner' || memberRole === 'cousin');
+  }
+
+  // Legacy un-migrated household compatibility (strictly matching firestore.rules isLegacyOwnerData)
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (hh.ownerId === uid || hh.createdBy === uid || hh.createdByUid === uid || hh.adminUid === uid) {
+    return true;
+  }
+  if (cleanEmail && String(hh.ownerEmail || '').trim().toLowerCase() === cleanEmail) {
+    return true;
+  }
+  const hasExplicitOwner = Boolean(
+    (typeof hh.ownerId === 'string' && hh.ownerId) ||
+      (typeof hh.createdBy === 'string' && hh.createdBy) ||
+      (typeof hh.createdByUid === 'string' && hh.createdByUid) ||
+      (typeof hh.adminUid === 'string' && hh.adminUid) ||
+      (typeof hh.ownerEmail === 'string' && hh.ownerEmail.trim())
+  );
+  if (!hasExplicitOwner && (memberRole === 'owner' || memberRole === 'admin')) {
+    return true;
+  }
+  if (isMember && (!memberRole || memberRole === 'owner' || memberRole === 'cousin' || memberRole === 'admin')) {
+    return true;
+  }
+  return false;
+}
+
+async function authorizeHouseholdBillFetch({ householdId, idToken, uid, email, env, fetcher }) {
+  const projectId =
+    (typeof env?.FIREBASE_PROJECT_ID === 'string' && env.FIREBASE_PROJECT_ID.trim()) || FIREBASE_PROJECT_ID;
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    projectId
+  )}/databases/(default)/documents/households/${encodeURIComponent(householdId)}`;
+
+  let res;
+  try {
+    res = await fetcher(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        Accept: 'application/json'
+      }
+    });
+  } catch (err) {
+    return { ok: false, status: 502, message: `Unable to verify household authorization: ${err.message}` };
+  }
+
+  if (res.status === 401 || res.status === 403 || res.status === 404) {
+    return {
+      ok: false,
+      status: 403,
+      message: 'Viewer accounts or non-members are not authorized to fetch utility bills'
+    };
+  }
+  if (!res.ok) {
+    return {
+      ok: false,
+      status: 502,
+      message: `Household authorization check failed (HTTP ${res.status})`
+    };
+  }
+
+  let docJson;
+  try {
+    docJson = await res.json();
+  } catch {
+    return { ok: false, status: 502, message: 'Invalid household authorization response' };
+  }
+
+  const hhData = decodeFirestoreFields(docJson?.fields || {});
+  if (!isAuthorizedFinancialHouseholdMember(hhData, uid, email)) {
+    return {
+      ok: false,
+      status: 403,
+      message: 'Only verified Owner or Cousin household members are authorized to fetch utility bills'
+    };
+  }
+
+  return { ok: true, household: hhData };
 }
 
 function extractCookies(res) {
@@ -453,18 +575,29 @@ export function redactStructure(value, depth = 0) {
   return typeof value;
 }
 
+function roundCurrency(n) {
+  return Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
+}
+
 export function parseDateToISO(value) {
   if (typeof value !== 'string') return '';
-  const raw = value.trim();
+  const raw = value.replace(/\*/g, '').replace(/\s+/g, ' ').trim();
   if (!raw) return '';
 
-  let m = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
-  if (m) {
+  const validYmd = (y, m, d) => {
+    const yn = Number(y);
+    const mn = Number(m);
+    const dn = Number(d);
+    return yn >= 1990 && yn <= 2100 && mn >= 1 && mn <= 12 && dn >= 1 && dn <= 31;
+  };
+
+  let m = raw.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+  if (m && validYmd(m[1], m[2], m[3])) {
     return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
   }
 
-  m = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
-  if (m) {
+  m = raw.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/);
+  if (m && validYmd(m[3], m[2], m[1])) {
     return `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`;
   }
 
@@ -473,7 +606,9 @@ export function parseDateToISO(value) {
     const mon = MONTHS[m[2].toLowerCase()];
     if (mon) {
       const year = m[3].length === 2 ? `20${m[3]}` : m[3];
-      return `${year}-${mon}-${m[1].padStart(2, '0')}`;
+      if (validYmd(year, mon, m[1])) {
+        return `${year}-${mon}-${m[1].padStart(2, '0')}`;
+      }
     }
   }
 
@@ -930,26 +1065,78 @@ function parseLabeledValue(text, patterns) {
 
 function parsePitcOrSngplDate(raw) {
   if (!raw) return '';
-  const iso = parseDateToISO(raw);
+  const cleaned = String(raw).replace(/\*/g, '').replace(/\s+/g, ' ').trim();
+  const iso = parseDateToISO(cleaned);
   if (iso) return iso;
-  // Handle "22 DEC 26" or "22 DEC 2026"
-  const m = raw.trim().match(/^(\d{1,2})[-\s]+([A-Za-z]+)[-\s]+(\d{2,4})$/);
+  // Handle "22 DEC 26" or "08-DEC-2026"
+  const m = cleaned.match(/^(\d{1,2})[-\s]+([A-Za-z]+)[-\s]+(\d{2,4})$/);
   if (m) {
     const mon = MONTHS[m[2].toLowerCase()];
     if (mon) {
       const year = m[3].length === 2 ? `20${m[3]}` : m[3];
-      return `${year}-${mon}-${m[1].padStart(2, '0')}`;
+      const dn = Number(m[1]);
+      if (dn >= 1 && dn <= 31) {
+        return `${year}-${mon}-${m[1].padStart(2, '0')}`;
+      }
     }
   }
   return '';
 }
 
+function findPairValueFiltered(pairs, includeRegexes, excludeRegex, validate = (v) => Boolean(v)) {
+  for (const re of includeRegexes) {
+    for (const [k, v] of pairs) {
+      if (excludeRegex && excludeRegex.test(k)) continue;
+      if (re.test(k) && v && validate(v)) return v;
+    }
+  }
+  return '';
+}
+
+const KNOWN_BILL_LABEL_RE =
+  /^(?:(?:payment\s+|bill\s+|last\s+)?due\s*date|bill(?:ing)?\s*month|current\s*(?:gas\s*|month\s*)?(?:bill|charges)|total\s*current\s*charges|arrears(?:\s*\/\s*previous\s*balance)?|previous\s*balance|grand\s*total|(?:amount\s+|total\s+)?payable\s*(?:within|by|on\s*or\s*before|after)\s*due\s*date|amount\s*payable|late\s*payment\s*surcharge|l\.?\s*p\.?\s*surcharge)\b/i;
+
+function buildTextPairs(bodyText) {
+  const raw = String(bodyText || '').replace(/\r/g, '');
+  const lines = raw
+    .split('\n')
+    .map((l) => stripNonAsciiLabelNoise(l))
+    .filter((l) => l && l !== '.');
+
+  const pairs = [];
+  for (let i = 0; i < lines.length; i++) {
+    const colonMatch = lines[i].match(/^([^:]{2,55}):\s*(.+)$/);
+    if (colonMatch) {
+      pairs.push([colonMatch[1].trim(), colonMatch[2].trim()]);
+    }
+    const cols = lines[i].split(/\t+|\s{2,}/).map((c) => c.trim()).filter(Boolean);
+    for (let c = 0; c + 1 < cols.length; c++) {
+      pairs.push([cols[c], cols[c + 1]]);
+    }
+    if (i + 1 < lines.length) {
+      const nextCols = lines[i + 1].split(/\t+|\s{2,}/).map((c) => c.trim()).filter(Boolean);
+      if (cols.length >= 2 && nextCols.length === cols.length) {
+        for (let c = 0; c < cols.length; c++) {
+          pairs.push([cols[c], nextCols[c]]);
+        }
+      }
+    }
+    if (!colonMatch && lines[i].length <= 60) {
+      for (let ahead = 1; ahead <= 4 && i + ahead < lines.length; ahead++) {
+        if (KNOWN_BILL_LABEL_RE.test(lines[i + ahead])) break;
+        pairs.push([lines[i], lines[i + ahead]]);
+      }
+    }
+  }
+  return { lines, text: lines.join('\n'), pairs };
+}
+
 function resolveMonthlyAmount({ payableAmt, grandAmt, currentAmt, arrearsAmt }) {
   const arr = arrearsAmt ?? 0;
-  if (payableAmt !== null && payableAmt > arr) return payableAmt - arr;
-  if (grandAmt !== null && grandAmt > arr) return grandAmt - arr;
-  if (payableAmt !== null && payableAmt > 0 && arr === 0) return payableAmt;
-  if (currentAmt !== null && currentAmt > 0) return currentAmt;
+  if (payableAmt !== null && payableAmt > arr) return roundCurrency(payableAmt - arr);
+  if (grandAmt !== null && grandAmt > arr) return roundCurrency(grandAmt - arr);
+  if (payableAmt !== null && payableAmt > 0 && arr === 0) return roundCurrency(payableAmt);
+  if (currentAmt !== null && currentAmt > 0) return roundCurrency(currentAmt);
   return null;
 }
 
@@ -1004,7 +1191,7 @@ export function parseIescoBillHtml(html) {
     ]);
 
   const payableRaw =
-    findPairValue(
+    findPairValueFiltered(
       pairs,
       [
         /^payable\s*within\s*due\s*date$/i,
@@ -1012,6 +1199,7 @@ export function parseIescoBillHtml(html) {
         /^amount\s*payable$/i,
         /within\s*due\s*date/i
       ],
+      /after\s*due\s*date|surcharge|\blps\b/i,
       isNum
     ) ||
     parseLabeledValue(text, [
@@ -1032,35 +1220,113 @@ export function parseIescoBillHtml(html) {
   return { amount, due, billMonth };
 }
 
-export function parseSngplBillHtml(html) {
-  const pairs = extractTablePairs(html);
-  const text = stripHtmlToText(html);
+function extractSngplStackedDatesAndAmounts(lines) {
+  // Handle vertical/columnar blocks where labels ("Due Date", "Payable Within Due Date", "Payable After Due Date")
+  // appear consecutively and their values appear immediately below in order.
+  const out = { dueRaw: '', payableWithinRaw: '', payableAfterRaw: '' };
+  const isDueLabel = (s) => /^(?:payment\s+|bill\s+|last\s+)?due\s*date\b/i.test(s) && !/within|after/i.test(s);
+  const isWithinLabel = (s) => /(?:amount\s+)?payable\s*(?:within|by|on\s*or\s*before)\s*due\s*date/i.test(s);
+  const isAfterLabel = (s) => /(?:amount\s+)?payable\s*after\s*due\s*date/i.test(s);
 
-  const isMonth = (v) => Boolean(parseBillingMonth(v));
+  for (let i = 0; i < lines.length; i++) {
+    const windowLabels = lines.slice(i, i + 4);
+    const hasDue = windowLabels.some(isDueLabel);
+    const hasWithin = windowLabels.some(isWithinLabel);
+    if (hasDue && hasWithin) {
+      const headers = [];
+      let j = i;
+      while (j < lines.length && headers.length < 4 && (isDueLabel(lines[j]) || isWithinLabel(lines[j]) || isAfterLabel(lines[j]))) {
+        headers.push(lines[j]);
+        j++;
+      }
+      if (headers.length >= 2) {
+        const vals = lines.slice(j, j + headers.length);
+        for (let k = 0; k < headers.length && k < vals.length; k++) {
+          if (isDueLabel(headers[k]) && !out.dueRaw && parsePitcOrSngplDate(vals[k])) {
+            out.dueRaw = vals[k];
+          } else if (isWithinLabel(headers[k]) && !out.payableWithinRaw && parseAmount(vals[k]) !== null) {
+            out.payableWithinRaw = vals[k];
+          } else if (isAfterLabel(headers[k]) && !out.payableAfterRaw && parseAmount(vals[k]) !== null) {
+            out.payableAfterRaw = vals[k];
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+export function parseSngplBillDetails(input) {
+  const rawStr = String(input || '');
+  const looksLikeHtml = /<[a-z][\s\S]*>/i.test(rawStr);
+  const tablePairs = looksLikeHtml ? extractTablePairs(rawStr) : [];
+  const plainText = looksLikeHtml ? stripHtmlToText(rawStr) : rawStr;
+  const { lines, text, pairs: textPairs } = buildTextPairs(plainText);
+  const stacked = extractSngplStackedDatesAndAmounts(lines);
+
+  const isMonth = (v) => Boolean(parseBillingMonth(v)) && !/due\s*date/i.test(String(v));
   const isDate = (v) => Boolean(parsePitcOrSngplDate(v));
   const isNum = (v) => parseAmount(v) !== null;
+  const dateCapture = '(\\d{1,2}[-./\\s]+(?:[A-Za-z]{3,9}|\\d{1,2})[-./\\s]+\\d{2,4}|\\d{4}[-./]\\d{1,2}[-./]\\d{1,2})';
 
   const monthRaw =
-    findPairValue(pairs, [/^bill(?:ing)?\s*month$/i, /bill(?:ing)?\s*month/i], isMonth) ||
+    findPairValueFiltered(tablePairs, [/^bill(?:ing)?\s*month$/i, /bill(?:ing)?\s*month/i], /due\s*date/i, isMonth) ||
+    findPairValueFiltered(textPairs, [/^bill(?:ing)?\s*month$/i, /bill(?:ing)?\s*month/i], /due\s*date/i, isMonth) ||
     parseLabeledValue(text, [
       /BILL(?:ING)?\s*MONTH\s*[:\-]?\s*([A-Za-z]{3,9}[-\s,/]+\d{2,4}|\d{1,2}[-\s/]\d{2,4})/i,
       /FOR\s*THE\s*MONTH\s*OF\s*[:\-]?\s*([A-Za-z]{3,9}[-\s,/]+\d{2,4})/i
     ]);
 
+  // Extract inline "Due Date: 08-12-2026" inside a single table cell as well as paired/labeled formats
+  let inlineCellDue = '';
+  for (const [k] of tablePairs) {
+    if (/(?:within|after)\s*due\s*date/i.test(k)) continue;
+    const m = k.match(new RegExp(`\\b(?:payment\\s+|bill\\s+|last\\s+)?due\\s*date\\b[^\\d]{0,16}${dateCapture}`, 'i'));
+    if (m && isDate(m[1])) {
+      inlineCellDue = m[1];
+      break;
+    }
+  }
+
   const dueRaw =
-    findPairValue(pairs, [/^due\s*date$/i, /due\s*date/i], isDate) ||
+    findPairValueFiltered(
+      tablePairs,
+      [/^(?:payment\s+|bill\s+|last\s+)?due\s*date\b/i, /\bdue\s*date\b/i],
+      /(?:within|after|after\s*the)\s*due\s*date/i,
+      isDate
+    ) ||
+    inlineCellDue ||
+    stacked.dueRaw ||
+    findPairValueFiltered(
+      textPairs,
+      [/^(?:payment\s+|bill\s+|last\s+)?due\s*date\b/i, /\bdue\s*date\b/i],
+      /(?:within|after|after\s*the)\s*due\s*date/i,
+      isDate
+    ) ||
     parseLabeledValue(text, [
-      /DUE\s*DATE\s*[:\-]?\s*(\d{1,2}[-\s/]+(?:[A-Za-z]{3,9}|\d{1,2})[-\s/]+\d{2,4}|\d{4}-\d{2}-\d{2})/i
+      new RegExp(`\\b(?:PAYMENT\\s+|BILL\\s+|LAST\\s+)?DUE\\s*DATE\\b\\s*(?:\\([^)]*\\))?\\s*[:\\-]?\\s*${dateCapture}`, 'i'),
+      new RegExp(`PAYABLE\\s+WITHIN\\s+DUE\\s+DATE\\s*\\(\\s*${dateCapture}\\s*\\)`, 'i')
     ]);
 
   const currentRaw =
-    findPairValue(
-      pairs,
+    findPairValueFiltered(
+      tablePairs,
       [
         /^current\s*(?:gas\s*)?(?:bill|charges)$/i,
         /^total\s*current\s*charges$/i,
         /current\s*(?:gas\s*)?(?:bill|charges)/i
       ],
+      /payable|after\s*due|surcharge/i,
+      isNum
+    ) ||
+    findPairValueFiltered(
+      textPairs,
+      [
+        /^current\s*(?:gas\s*)?(?:bill|charges)$/i,
+        /^total\s*current\s*charges$/i,
+        /current\s*(?:gas\s*)?(?:bill|charges)/i
+      ],
+      /payable|after\s*due|surcharge/i,
       isNum
     ) ||
     parseLabeledValue(text, [
@@ -1069,75 +1335,128 @@ export function parseSngplBillHtml(html) {
     ]);
 
   const arrearsRaw =
-    findPairValue(pairs, [/^arrears$/i, /\barrears\b/i], isNum) ||
-    parseLabeledValue(text, [
-      /ARREARS\s*[:\-]?\s*(?:Rs\.?|PKR)?\s*([\d,]+(?:\.\d+)?)/i
-    ]);
-
-  const payableRaw =
-    findPairValue(
-      pairs,
-      [
-        /payable\s*within\s*due\s*date/i,
-        /^amount\s*payable$/i,
-        /within\s*due\s*date/i
-      ],
+    findPairValueFiltered(
+      tablePairs,
+      [/^arrears(?:\s*\/\s*previous\s*balance)?$/i, /\barrears\b/i, /^previous\s*balance$/i],
+      /after\s*due|surcharge/i,
+      isNum
+    ) ||
+    findPairValueFiltered(
+      textPairs,
+      [/^arrears(?:\s*\/\s*previous\s*balance)?$/i, /\barrears\b/i, /^previous\s*balance$/i],
+      /after\s*due|surcharge/i,
       isNum
     ) ||
     parseLabeledValue(text, [
-      /PAYABLE\s*WITHIN\s*DUE\s*DATE\s*[:\-]?\s*(?:Rs\.?|PKR)?\s*([\d,]+(?:\.\d+)?)/i,
-      /AMOUNT\s*PAYABLE\s*[:\-]?\s*(?:Rs\.?|PKR)?\s*([\d,]+(?:\.\d+)?)/i
+      /\bARREARS(?:\s*\/\s*PREVIOUS\s*BALANCE)?\b\s*[:\-]?\s*(?:Rs\.?|PKR)?\s*([\d,]+(?:\.\d+)?)/i
     ]);
 
-  const currentAmt = parseAmount(currentRaw);
-  const arrearsAmt = parseAmount(arrearsRaw) ?? 0;
-  const payableAmt = parseAmount(payableRaw);
+  const payableWithinRaw =
+    findPairValueFiltered(
+      tablePairs,
+      [
+        /^(?:amount\s+|total\s+)?payable\s*(?:within|by|on\s*or\s*before)\s*due\s*date\b/i,
+        /payable\s*within\s*due\s*date/i,
+        /^(?:net\s+)?amount\s*payable$/i,
+        /within\s*due\s*date/i
+      ],
+      /after\s*due\s*date|late\s*payment|surcharge|\blps\b/i,
+      isNum
+    ) ||
+    stacked.payableWithinRaw ||
+    findPairValueFiltered(
+      textPairs,
+      [
+        /^(?:amount\s+|total\s+)?payable\s*(?:within|by|on\s*or\s*before)\s*due\s*date\b/i,
+        /payable\s*within\s*due\s*date/i,
+        /^(?:net\s+)?amount\s*payable$/i,
+        /within\s*due\s*date/i
+      ],
+      /after\s*due\s*date|late\s*payment|surcharge|\blps\b/i,
+      isNum
+    ) ||
+    parseLabeledValue(text, [
+      /(?:AMOUNT\s+|TOTAL\s+)?PAYABLE\s*WITHIN\s*DUE\s*DATE\s*(?:\([^)]*\))?\s*[:\-]?\s*(?:Rs\.?|PKR)?\s*([\d,]+(?:\.\d+)?)/i,
+      /\bAMOUNT\s*PAYABLE\b(?!\s*AFTER)\s*[:\-]?\s*(?:Rs\.?|PKR)?\s*([\d,]+(?:\.\d+)?)/i
+    ]);
 
-  let amount = null;
-  if (currentAmt !== null && currentAmt > 0) {
-    amount = currentAmt;
-  } else if (payableAmt !== null && payableAmt > arrearsAmt) {
-    amount = payableAmt - arrearsAmt;
-  } else if (payableAmt !== null && payableAmt > 0 && arrearsAmt === 0) {
-    amount = payableAmt;
-  }
+  const payableAfterRaw =
+    findPairValueFiltered(
+      tablePairs,
+      [/^(?:amount\s+|total\s+)?payable\s*after\s*due\s*date\b/i, /payable\s*after\s*due\s*date/i, /after\s*due\s*date/i],
+      /within\s*due\s*date/i,
+      isNum
+    ) ||
+    stacked.payableAfterRaw ||
+    findPairValueFiltered(
+      textPairs,
+      [/^(?:amount\s+|total\s+)?payable\s*after\s*due\s*date\b/i, /payable\s*after\s*due\s*date/i, /after\s*due\s*date/i],
+      /within\s*due\s*date/i,
+      isNum
+    ) ||
+    parseLabeledValue(text, [
+      /(?:AMOUNT\s+|TOTAL\s+)?PAYABLE\s*AFTER\s*DUE\s*DATE\s*(?:\([^)]*\))?\s*[:\-]?\s*(?:Rs\.?|PKR)?\s*([\d,]+(?:\.\d+)?)/i
+    ]);
+
+  const lpsRaw =
+    findPairValueFiltered(
+      tablePairs,
+      [/^late\s*payment\s*surcharge$/i, /^l\.?\s*p\.?\s*surcharge$/i, /late\s*payment\s*surcharge/i, /\bl\.?\s*p\.?\s*s\.?\b/i],
+      /payable\s*(?:within|after)/i,
+      isNum
+    ) ||
+    findPairValueFiltered(
+      textPairs,
+      [/^late\s*payment\s*surcharge$/i, /^l\.?\s*p\.?\s*surcharge$/i, /late\s*payment\s*surcharge/i, /\bl\.?\s*p\.?\s*s\.?\b/i],
+      /payable\s*(?:within|after)/i,
+      isNum
+    ) ||
+    parseLabeledValue(text, [
+      /(?:LATE\s*PAYMENT\s*SURCHARGE|L\.?\s*P\.?\s*SURCHARGE)\s*[:\-]?\s*(?:Rs\.?|PKR)?\s*([\d,]+(?:\.\d+)?)/i
+    ]);
+
+  const currentBill = parseAmount(currentRaw);
+  const arrears = parseAmount(arrearsRaw) ?? 0;
+  const payableWithinDueDate = parseAmount(payableWithinRaw);
+  const payableAfterDueDate = parseAmount(payableAfterRaw);
+  const explicitLps = parseAmount(lpsRaw);
+  const latePaymentSurcharge =
+    explicitLps !== null
+      ? explicitLps
+      : payableWithinDueDate !== null && payableAfterDueDate !== null && payableAfterDueDate >= payableWithinDueDate
+        ? roundCurrency(payableAfterDueDate - payableWithinDueDate)
+        : null;
+
+  // Never include latePaymentSurcharge or payableAfterDueDate in monthly amount, even after due date has passed.
+  const amount = resolveMonthlyAmount({
+    payableAmt: payableWithinDueDate,
+    grandAmt: null,
+    currentAmt: currentBill,
+    arrearsAmt: arrears
+  });
 
   const due = parsePitcOrSngplDate(dueRaw);
   const billMonth = parseBillingMonth(monthRaw) || parseBillingMonth(due);
 
+  return {
+    amount,
+    due,
+    billMonth,
+    currentBill,
+    arrears,
+    payableWithinDueDate,
+    payableAfterDueDate,
+    latePaymentSurcharge
+  };
+}
+
+export function parseSngplBillHtml(html) {
+  const { amount, due, billMonth } = parseSngplBillDetails(html);
   return { amount, due, billMonth };
 }
 
 export function parseIescoBillText(bodyText) {
-  const raw = String(bodyText || '').replace(/\r/g, '');
-  const cleanedRaw = raw.replace(/CERTIFICATE\s+OF\s+COLLECTION\s+OF\s+TAX[\s\S]*$/i, '');
-  const lines = cleanedRaw
-    .split('\n')
-    .map((l) => stripNonAsciiLabelNoise(l))
-    .filter((l) => l && l !== '.');
-
-  const pairs = [];
-  for (let i = 0; i < lines.length; i++) {
-    const cols = lines[i].split(/\t+|\s{2,}/).map((c) => c.trim()).filter(Boolean);
-    for (let c = 0; c + 1 < cols.length; c++) {
-      pairs.push([cols[c], cols[c + 1]]);
-    }
-    if (i + 1 < lines.length) {
-      const nextCols = lines[i + 1].split(/\t+|\s{2,}/).map((c) => c.trim()).filter(Boolean);
-      if (cols.length >= 2 && nextCols.length === cols.length) {
-        for (let c = 0; c < cols.length; c++) {
-          pairs.push([cols[c], nextCols[c]]);
-        }
-      }
-    }
-    if (lines[i].length <= 45) {
-      for (let ahead = 1; ahead <= 4 && i + ahead < lines.length; ahead++) {
-        pairs.push([lines[i], lines[i + ahead]]);
-      }
-    }
-  }
-
-  const text = lines.join('\n');
+  const { text, pairs } = buildTextPairs(String(bodyText || '').replace(/CERTIFICATE\s+OF\s+COLLECTION\s+OF\s+TAX[\s\S]*$/i, ''));
   const isMonth = (v) => Boolean(parseBillingMonth(v));
   const isDate = (v) => Boolean(parsePitcOrSngplDate(v));
   const isNum = (v) => parseAmount(v) !== null;
@@ -1147,8 +1466,8 @@ export function parseIescoBillText(bodyText) {
     parseLabeledValue(text, [/BILL\s*MONTH\s*[:\-\n ]+([A-Za-z]{3,9}[-\s,/]+\d{2,4}|\d{1,2}[-\s/]\d{2,4})/i]);
 
   const dueRaw =
-    findPairValue(pairs, [/^due\s*date$/i], isDate) ||
-    parseLabeledValue(text, [/DUE\s*DATE\s*[:\-\n ]+(\d{1,2}[-\s/]+(?:[A-Za-z]{3,9}|\d{1,2})[-\s/]+\d{2,4}|\d{4}-\d{2}-\d{2})/i]);
+    findPairValueFiltered(pairs, [/^due\s*date$/i, /\bdue\s*date\b/i], /(?:within|after)\s*due\s*date/i, isDate) ||
+    parseLabeledValue(text, [/DUE\s*DATE\s*[:\-\n ]+(\d{1,2}[-./\s]+(?:[A-Za-z]{3,9}|\d{1,2})[-./\s]+\d{2,4}|\d{4}[-./]\d{1,2}[-./]\d{1,2})/i]);
 
   const currentRaw =
     findPairValue(pairs, [/^current\s*(?:month\s*)?bill$/i, /^total\s*current\s*charges$/i], isNum) ||
@@ -1163,7 +1482,12 @@ export function parseIescoBillText(bodyText) {
     parseLabeledValue(text, [/GRAND\s*TOTAL\s*[:\-\n ]+(?:Rs\.?|PKR)?\s*([\d,]+(?:\.\d+)?)/i]);
 
   const payableRaw =
-    findPairValue(pairs, [/^payable\s*within\s*due\s*date$/i, /payable\s*within\s*due\s*date/i], isNum) ||
+    findPairValueFiltered(
+      pairs,
+      [/^payable\s*within\s*due\s*date$/i, /payable\s*within\s*due\s*date/i],
+      /after\s*due\s*date|surcharge|\blps\b/i,
+      isNum
+    ) ||
     parseLabeledValue(text, [/PAYABLE\s*WITHIN\s*DUE\s*DATE\s*[:\-\n ]+(?:Rs\.?|PKR)?\s*([\d,]+(?:\.\d+)?)/i]);
 
   const amount = resolveMonthlyAmount({
@@ -1179,7 +1503,8 @@ export function parseIescoBillText(bodyText) {
 }
 
 export function parseSngplBillText(bodyText) {
-  return parseIescoBillText(bodyText);
+  const { amount, due, billMonth } = parseSngplBillDetails(bodyText);
+  return { amount, due, billMonth };
 }
 
 async function fetchIescoCaptchaImage(cookies, srcPath, fetcher) {
@@ -1493,7 +1818,7 @@ async function verifySngplCaptcha({ account, month, sessionToken, captcha, allow
     return reply({ ok: false, message: 'SNGPL requires Consumer Portal login for this account type.' }, 403);
   }
 
-  const parsed = parseSngplBillHtml(html);
+  const parsed = parseSngplBillDetails(html);
   if (parsed.amount === null || parsed.amount <= 0) {
     return reply({ ok: false, message: 'SNGPL bill page did not contain a readable monthly bill amount' }, 502);
   }
@@ -1515,6 +1840,13 @@ async function verifySngplCaptcha({ account, month, sessionToken, captcha, allow
     amount: parsed.amount,
     due: parsed.due,
     paymentStatus: '',
+    breakdown: {
+      currentBill: parsed.currentBill,
+      arrears: parsed.arrears,
+      payableWithinDueDate: parsed.payableWithinDueDate,
+      payableAfterDueDate: parsed.payableAfterDueDate,
+      latePaymentSurcharge: parsed.latePaymentSurcharge
+    },
     source: 'SNGPL Official Bill (sngpl.com.pk)'
   });
 }
@@ -1569,12 +1901,14 @@ export function createWorker({
 
       if (
         !data ||
+        typeof data.householdId !== 'string' ||
+        !/^[A-Za-z0-9_-]{3,128}$/.test(data.householdId.trim()) ||
         !PROVIDERS.has(data.provider) ||
         typeof data.account !== 'string' ||
         !/^[A-Za-z0-9@._+/:, -]{1,80}$/.test(data.account.trim()) ||
         !/^\d{4}-(0[1-9]|1[0-2])$/.test(data.month)
       ) {
-        return withCorsHeaders(reply({ ok: false, message: 'Invalid account or month' }, 400), cors.headers);
+        return withCorsHeaders(reply({ ok: false, message: 'Invalid household, account, or month' }, 400), cors.headers);
       }
 
       if (data.ntlno !== undefined && (typeof data.ntlno !== 'string' || data.ntlno.trim().length > 40)) {
@@ -1583,6 +1917,18 @@ export function createWorker({
 
       if (data.password !== undefined && (typeof data.password !== 'string' || data.password.length > 128)) {
         return withCorsHeaders(reply({ ok: false, message: 'Invalid password' }, 400), cors.headers);
+      }
+
+      const authz = await authorizeHouseholdBillFetch({
+        householdId: data.householdId.trim(),
+        idToken: auth.idToken,
+        uid: auth.uid,
+        email: auth.email,
+        env,
+        fetcher: injectedFetch
+      });
+      if (!authz.ok) {
+        return withCorsHeaders(reply({ ok: false, message: authz.message }, authz.status), cors.headers);
       }
 
       const allowLatest = Boolean(data.allowLatest);
@@ -1629,7 +1975,8 @@ export function createWorker({
                   client: browserClient,
                   encodeSession: encodeUserSession,
                   parseSngplBillText,
-                  parseSngplBillHtml
+                  parseSngplBillHtml,
+                  parseSngplBillDetails
                 });
                 return finish(reply(res.body, res.status));
               }

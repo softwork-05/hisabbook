@@ -48,6 +48,21 @@
       --ink: #11203d;
       --ink-muted: #4b5d82;
     }
+    body.theme-father {
+      --bg: #f2f3fc;
+      --surface-muted: #f6f7fe;
+      --input-border: #9aa2e0;
+      --readonly-bg: #eceefa;
+      --focus-border: #4f46e5;
+      --focus-ring: rgba(79, 70, 229, .24);
+      --brand: #4338ca;
+      --brand-strong: #3730a3;
+      --brand-soft: #e0e7ff;
+      --hero-grad: linear-gradient(135deg, #312e81 0%, #4f46e5 100%);
+      --border: #d7dbf6;
+      --ink: #17183b;
+      --ink-muted: #525680;
+    }
     @media (prefers-color-scheme: dark) {
       :root {
         --bg: #0c1613;
@@ -83,6 +98,22 @@
         --ink: #e8effc;
         --ink-muted: #9fb3d9;
         --brand-soft: #1a3363;
+      }
+      body.theme-father {
+        --bg: #0d0f24;
+        --surface: #141836;
+        --surface-muted: #1b2045;
+        --input-bg: #0f132b;
+        --input-border: #4b5499;
+        --readonly-bg: #181d3d;
+        --focus-border: #818cf8;
+        --focus-ring: rgba(129, 140, 248, .28);
+        --border: #2b3266;
+        --ink: #eceeff;
+        --ink-muted: #a8add9;
+        --brand: #818cf8;
+        --brand-strong: #6366f1;
+        --brand-soft: #232963;
       }
     }
     * { box-sizing: border-box; }
@@ -595,13 +626,13 @@
       <div class="brand-mark" style="margin:0 auto;width:48px;height:48px;font-size:22px">H</div>
       <h2>Sign in to HisabBook</h2>
       <p style="margin:0;color:var(--ink-muted);font-size:14px">
-        Real-time two-user shared household utility billing, split reimbursement tracking, and automated portal fetching.
+        Real-time shared household utility billing, split reimbursement tracking, and read-only monthly share viewer access.
       </p>
       <div class="auth-features">
-        <div>✓ Separate Google Sign-In for Household Owner &amp; Cousin</div>
-        <div>✓ Emerald payable dashboard &amp; Blue receivable dashboard</div>
+        <div>✓ Separate Google Sign-In for Owner, Cousin &amp; Father (Viewer)</div>
+        <div>✓ Emerald payable, Blue receivable &amp; Indigo read-only viewer themes</div>
         <div>✓ Full/partial payments with Cousin confirmation tracking</div>
-        <div>✓ Private personal expenses isolated per account</div>
+        <div>✓ Strict privacy isolation for viewer summaries &amp; private expenses</div>
       </div>
       <p id="localMigrationHint" class="badge warn" style="margin:0 auto 14px;display:none"></p>
       <button id="signInBtn" type="button" style="width:100%">Continue with Google</button>
@@ -612,7 +643,7 @@
     <div id="appView" hidden>
       <div id="inviteBanner" class="invite-banner" hidden></div>
 
-      <nav class="nav-tabs" role="tablist">
+      <nav id="navTabs" class="nav-tabs" role="tablist">
         <button type="button" id="tabDashboard" class="secondary sm tab-btn" role="tab" aria-selected="true">Dashboard</button>
         <button type="button" id="tabHistory" class="secondary sm tab-btn" role="tab" aria-selected="false">History</button>
         <button type="button" id="tabMembers" class="secondary sm tab-btn" role="tab" aria-selected="false">Members</button>
@@ -637,10 +668,10 @@
 
           <div class="card month-panel">
             <div>
-              <label for="month">Reimbursement month</label>
+              <label id="monthLabel" for="month">Reimbursement month</label>
               <input type="month" id="month">
             </div>
-            <div style="display:flex;flex-direction:column;gap:8px">
+            <div id="monthActionButtons" style="display:flex;flex-direction:column;gap:8px">
               <button id="fetchAll" type="button" style="width:100%">↻ Fetch missing bills</button>
               <button id="toggleMaskBtn" type="button" class="secondary sm" style="width:100%">Show account numbers</button>
             </div>
@@ -650,6 +681,28 @@
         <section id="pendingConfirmSection" class="pending-box" hidden></section>
 
         <div id="bills" class="bills-grid"></div>
+
+        <section id="fatherHistorySection" class="card" style="margin-top:16px" hidden>
+          <div class="topbar" style="margin-bottom:8px">
+            <div>
+              <h3 style="margin:0;font-size:16px">Previous Months · Owner Share Totals</h3>
+              <div class="subtitle">Select any month to view individual utility shares. Totals never depend on payment status.</div>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Month</th>
+                  <th>Recorded Bills</th>
+                  <th>Status</th>
+                  <th>Owner Total Share</th>
+                </tr>
+              </thead>
+              <tbody id="fatherHistoryBody"></tbody>
+            </table>
+          </div>
+        </section>
 
         <section id="personalExpensesSection" class="card" style="margin-top:16px">
           <div class="topbar" style="margin-bottom:8px">
@@ -755,12 +808,17 @@
           </div>
 
           <div class="card">
-            <h3 style="margin:0 0 8px;font-size:16px">Invite Cousin (Google Account)</h3>
-            <p class="subtitle" style="margin:0 0 10px">
-              Enter your cousin's Google email address. When they sign in with Google, they can accept the invite into this shared household.
+            <h3 style="margin:0 0 8px;font-size:16px">Invite Household Member (Google Account)</h3>
+            <p id="inviteRoleHint" class="subtitle" style="margin:0 0 10px">
+              Select Cousin (shared ledger partner) or Father (read-only Owner share viewer), then enter their Google email address.
             </p>
             <div id="inviteOwnerControls">
-              <label class="field-label" for="inviteEmailInput">Cousin's Google Email</label>
+              <label class="field-label" for="inviteRoleSelect">Role</label>
+              <select id="inviteRoleSelect" style="margin-bottom:8px">
+                <option value="cousin">Cousin (Receivable · Shared Partner)</option>
+                <option value="father">Father (Viewer · Read-Only Owner Shares)</option>
+              </select>
+              <label id="inviteEmailLabel" class="field-label" for="inviteEmailInput">Cousin's Google Email</label>
               <input id="inviteEmailInput" type="email" placeholder="cousin@gmail.com">
               <button id="sendInviteBtn" type="button" style="width:100%;margin-top:8px">Send Invitation</button>
             </div>
@@ -792,7 +850,7 @@
         </div>
       </section>
 
-      <footer>
+      <footer id="appFooter">
         Missing bills remain pending and are never counted as zero. Real-time sync powered by Firebase Cloud Firestore.
       </footer>
     </div>

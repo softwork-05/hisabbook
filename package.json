@@ -11,9 +11,11 @@
     "test:rules": "firebase emulators:exec --only firestore --project hisab-book-33f62 \"node --test test-rules/rules.test.mjs\""
   },
   "devDependencies": {
-    "@firebase/rules-unit-testing": "^6.0.0"
+    "@firebase/rules-unit-testing": "^6.0.0",
+    "firebase": "^13.4.0"
   },
   "dependencies": {
+    "@cloudflare/puppeteer": "^2.0.1",
     "express": "^5.3.0"
   }
 }

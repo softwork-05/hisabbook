@@ -8,13 +8,16 @@ import {
   signOut,
   onAuthStateChanged,
   setPersistence,
-  browserLocalPersistence
+  browserLocalPersistence,
+  browserSessionPersistence,
+  inMemoryPersistence
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
 import {
   getFirestore,
   initializeFirestore,
   persistentLocalCache,
   persistentMultipleTabManager,
+  memoryLocalCache,
   doc,
   collection,
   getDoc,
@@ -47,7 +50,8 @@ import {
   findDuplicateMonth,
   normalizeMonthBills,
   computeHouseholdMonthSummary,
-  validateNewReimbursement
+  validateNewReimbursement,
+  buildOwnerViewerSummary
 } from './ledger-logic.js';
 
 const $ = (id) => document.getElementById(id);
@@ -77,17 +81,74 @@ function todayIso() {
 $('month').value = currentCalendarMonth();
 $('pMonth').value = currentCalendarMonth();
 
+function safeSessionGet(key) {
+  try {
+    return window.sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeSessionSet(key, val) {
+  try {
+    window.sessionStorage.setItem(key, val);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function safeSessionRemove(key) {
+  try {
+    window.sessionStorage.removeItem(key);
+  } catch {
+    // Ignore storage access errors in restricted browsers
+  }
+}
+
 const app = initializeApp(FIREBASE_CONFIG);
 const auth = getAuth(app);
-setPersistence(auth, browserLocalPersistence).catch(() => {});
+let authPersistenceNote = '';
+const authPersistenceReady = (async () => {
+  for (const [mode, label] of [
+    [browserLocalPersistence, 'local'],
+    [browserSessionPersistence, 'session'],
+    [inMemoryPersistence, 'memory']
+  ]) {
+    try {
+      await setPersistence(auth, mode);
+      if (label !== 'local') {
+        authPersistenceNote =
+          label === 'session'
+            ? 'Browser storage is restricted; sign-in will last for this tab session only.'
+            : 'Browser cookies/storage are disabled; you may need to sign in again after refreshing.';
+      }
+      return label;
+    } catch {
+      // Try next persistence fallback for strict mobile browsers / Private mode
+    }
+  }
+  return 'memory';
+})();
 
 let db;
+const hasIndexedDb = typeof indexedDB !== 'undefined';
 try {
   db = initializeFirestore(app, {
-    localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() })
+    localCache: hasIndexedDb
+      ? persistentLocalCache({ tabManager: persistentMultipleTabManager() })
+      : memoryLocalCache(),
+    experimentalAutoDetectLongPolling: true
   });
 } catch {
-  db = getFirestore(app);
+  try {
+    db = initializeFirestore(app, {
+      localCache: memoryLocalCache(),
+      experimentalAutoDetectLongPolling: true
+    });
+  } catch {
+    db = getFirestore(app);
+  }
 }
 
 const googleProvider = new GoogleAuthProvider();
@@ -101,6 +162,8 @@ const state = {
   householdReady: false,
   providers: structuredClone(DEFAULT_PROVIDERS),
   monthsByKey: {},
+  viewerSummariesByKey: {},
+  viewerMembers: [],
   reimbursements: [],
   invitations: [],
   pendingInvitesForMe: [],
@@ -119,7 +182,7 @@ function isHouseholdReady() {
       state.householdId &&
       state.household &&
       state.householdReady &&
-      (state.role === 'owner' || state.role === 'cousin')
+      (state.role === 'owner' || state.role === 'cousin' || state.role === 'father')
   );
 }
 
@@ -127,7 +190,11 @@ function isAuthorizedOwner() {
   return isHouseholdReady() && state.role === 'owner';
 }
 
-async function runFirestoreStep(step, path, fn) {
+function isAuthorizedFather() {
+  return isHouseholdReady() && state.role === 'father';
+}
+
+async function runFirestoreStep(step, path, fn, { optional = false } = {}) {
   console.info(`[HisabBook][Firestore] -> ${step}`, { path, uid: state.user?.uid || '' });
   try {
     const res = await fn();
@@ -136,7 +203,8 @@ async function runFirestoreStep(step, path, fn) {
   } catch (err) {
     const code = err?.code || 'unknown';
     const message = err?.message || String(err);
-    console.error(`[HisabBook][Firestore] FAILED ${step}`, { path, code, message, err });
+    const logFn = optional ? console.warn : console.error;
+    logFn(`[HisabBook][Firestore] ${optional ? 'SKIPPED' : 'FAILED'} ${step}`, { path, code, message, err });
     const wrapped = new Error(`${message} (step: ${step}, path: ${path}, code: ${code})`);
     wrapped.code = code;
     wrapped.step = step;
@@ -171,27 +239,51 @@ function applyRoleTheme() {
   const ready = isHouseholdReady();
   const isCousin = ready && state.role === 'cousin';
   const isOwner = ready && state.role === 'owner';
+  const isFather = ready && state.role === 'father';
   document.body.classList.toggle('theme-cousin', isCousin);
-  $('roleBadge').textContent = isCousin
-    ? 'Cousin (Receivable)'
-    : isOwner
-      ? 'Owner (Payable)'
-      : state.householdId && !state.household
-        ? 'Connecting…'
-        : state.householdId
-          ? 'Role Unverified'
-          : 'Pending Setup';
-  $('roleBadge').className = isCousin ? 'badge info' : isOwner ? 'badge ok' : 'badge warn';
+  document.body.classList.toggle('theme-father', isFather);
+
+  const themeMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeMeta) {
+    themeMeta.content = isFather ? '#4338ca' : isCousin ? '#1d4ed8' : '#065f46';
+  }
+
+  $('roleBadge').textContent = isFather
+    ? 'Father (Viewer)'
+    : isCousin
+      ? 'Cousin (Receivable)'
+      : isOwner
+        ? 'Owner (Payable)'
+        : state.householdId && !state.household
+          ? 'Connecting…'
+          : state.householdId
+            ? 'Role Unverified'
+            : 'Pending Setup';
+  $('roleBadge').className = isFather || isCousin ? 'badge info' : isOwner ? 'badge ok' : 'badge warn';
   $('householdSubtitle').textContent = state.household?.name
-    ? `${state.household.name} · Shared household ledger`
+    ? `${state.household.name} · ${isFather ? 'Read-only owner share summary' : 'Shared household ledger'}`
     : 'Shared household utility ledger';
+
+  $('navTabs').hidden = isFather;
+  if (isFather && $('dashboardPanel').hidden) {
+    switchTab('dashboard');
+  }
+  $('monthLabel').textContent = isFather ? 'Billing month' : 'Reimbursement month';
+  $('monthActionButtons').hidden = isFather;
   $('openPayModalBtn').hidden = !isOwner;
   $('openPayModalBtn').disabled = !isOwner;
-  $('fetchAll').disabled = !ready;
+  $('fetchAll').disabled = !ready || isFather;
   $('inviteOwnerControls').hidden = !isOwner;
+  $('personalExpensesSection').hidden = isFather;
+  $('fatherHistorySection').hidden = !isFather;
+  if (isFather) $('pendingConfirmSection').hidden = true;
+  $('appFooter').textContent = isFather
+    ? 'Missing bills remain Pending and are never counted as zero. Real-time read-only share summary synced via Firebase.'
+    : 'Missing bills remain pending and are never counted as zero. Real-time sync powered by Firebase Cloud Firestore.';
 }
 
 function switchTab(name) {
+  const safeName = isAuthorizedFather() ? 'dashboard' : name;
   const tabs = ['dashboard', 'history', 'members', 'settings'];
   const panelMap = {
     dashboard: 'dashboardPanel',
@@ -206,11 +298,11 @@ function switchTab(name) {
     settings: 'tabSettings'
   };
   for (const t of tabs) {
-    const active = t === name;
+    const active = t === safeName;
     $(panelMap[t]).hidden = !active;
     $(btnMap[t]).setAttribute('aria-selected', String(active));
   }
-  if (name === 'settings') renderSettingsForm({ force: !state.settingsDirty });
+  if (safeName === 'settings') renderSettingsForm({ force: !state.settingsDirty });
 }
 
 $('tabDashboard').onclick = () => switchTab('dashboard');
@@ -244,9 +336,10 @@ function renderInviteBanner() {
   }
   banner.hidden = false;
   const inv = pending[0];
+  const invRoleLabel = inv.role === 'father' ? 'Father (Read-Only Viewer)' : 'Cousin';
   const info = el('div', '', banner);
   el('strong', `Household Invitation from ${inv.ownerEmail || 'Owner'}`, info);
-  el('div', `Join shared household "${inv.householdName || 'Shared Household'}" as Cousin`, info, 'subtitle');
+  el('div', `Join shared household "${inv.householdName || 'Shared Household'}" as ${invRoleLabel}`, info, 'subtitle');
 
   const actions = el('div', '', banner, 'card-actions');
   const accBtn = el('button', 'Accept Invitation', actions, 'sm');
@@ -348,8 +441,129 @@ function renderHeroAndPending(month, summary) {
   }
 }
 
+function renderFatherDashboard(month) {
+  const vs = state.viewerSummariesByKey[month] || null;
+  const recordedCount = vs ? Number(vs.recordedBillCount || 0) : 0;
+  const pendingCount = vs ? Number(vs.pendingBillCount || 0) : PROVIDER_ORDER.length;
+  const duplicateCount = vs ? Number(vs.duplicateCount || 0) : 0;
+  const ownerShareTotal = vs && Number.isFinite(vs.ownerShareTotal) ? vs.ownerShareTotal : 0;
+
+  $('heroEyebrow').textContent = `Owner's monthly utility shares (${month}) · PKR`;
+  $('total').textContent = `Rs. ${money(ownerShareTotal)}`;
+
+  const statsEl = $('heroStats');
+  statsEl.replaceChildren();
+  const statPairs = [
+    ['Billing month', month],
+    ['Bills recorded', `${recordedCount} / ${PROVIDER_ORDER.length}`],
+    ['Missing bills', String(pendingCount)]
+  ];
+  if (duplicateCount > 0) {
+    statPairs.push(['Duplicates excluded', String(duplicateCount)]);
+  }
+  for (const [label, val] of statPairs) {
+    const box = el('div', '', statsEl);
+    el('div', label, box, 'hero-stat-label');
+    el('div', val, box, 'hero-stat-val');
+  }
+
+  if (!vs) {
+    $('complete').textContent = `No bill summary synced for ${month} yet · Pending`;
+  } else {
+    const parts = [];
+    if (pendingCount > 0) {
+      parts.push(`Partial total · ${pendingCount} bill(s) pending`);
+    } else {
+      parts.push('All 5 monthly utility shares recorded ✓');
+    }
+    if (duplicateCount > 0) parts.push(`${duplicateCount} duplicate invoice excluded`);
+    $('complete').textContent = parts.join(' · ');
+  }
+
+  $('pendingConfirmSection').hidden = true;
+  $('bills').replaceChildren();
+
+  for (const id of PROVIDER_ORDER) {
+    const def = DEFAULT_PROVIDERS[id];
+    const item = vs?.items?.[id] || null;
+    const available = Boolean(item?.available && Number.isFinite(item?.ownerShareAmount));
+    const isDuplicate = Boolean(item?.isDuplicate);
+    const sharePct = Number.isFinite(item?.ownerShare) ? item.ownerShare : null;
+
+    const card = el('article', '', $('bills'), `bill-card${isDuplicate ? ' is-settled' : ''}`);
+    const head = el('div', '', card, 'bill-head');
+
+    const idWrap = el('div', '', head, 'bill-id');
+    el('div', PROVIDER_ICONS[id] || '📄', idWrap, 'bill-icon');
+    const titleWrap = el('div', '', idWrap);
+    el('h3', item?.name || def.name, titleWrap, 'bill-title');
+    el(
+      'div',
+      sharePct !== null ? `Owner's ${sharePct}% share` : "Owner's configured share",
+      titleWrap,
+      'meta-line'
+    );
+
+    el(
+      'div',
+      available ? `Rs. ${money(item.ownerShareAmount)}` : isDuplicate ? 'Duplicate' : 'Pending',
+      head,
+      `bill-share${!available ? (isDuplicate ? ' excluded' : ' pending') : ''}`
+    );
+
+    const badges = el('div', '', card, 'badges');
+    if (available) {
+      const invMonth = item.invoiceMonth || month;
+      el('span', `Invoice: ${invMonth}`, badges, invMonth !== month ? 'badge info' : 'badge');
+      if (item.due) el('span', `Due: ${item.due}`, badges, 'badge');
+      if (sharePct !== null) el('span', `${sharePct}% share`, badges, 'badge ok');
+    } else if (isDuplicate) {
+      el('span', `Duplicate (counted in ${item.duplicateOf || 'previous month'})`, badges, 'badge danger');
+    } else {
+      el('span', 'Not Available / Pending', badges, 'badge warn');
+      if (sharePct !== null) el('span', `Configured: ${sharePct}% share`, badges, 'badge');
+    }
+  }
+
+  const fhBody = $('fatherHistoryBody');
+  fhBody.replaceChildren();
+  const keys = Object.keys(state.viewerSummariesByKey).sort((a, b) => b.localeCompare(a));
+  if (!keys.length) {
+    const tr = el('tr', '', fhBody);
+    const td = el('td', 'No monthly share summaries synced yet.', tr);
+    td.colSpan = 4;
+  } else {
+    for (const m of keys) {
+      const s = state.viewerSummariesByKey[m];
+      const tr = el('tr', '', fhBody);
+      const tdMonth = el('td', '', tr);
+      const linkBtn = el('button', m, tdMonth, 'ghost');
+      linkBtn.type = 'button';
+      linkBtn.onclick = () => {
+        $('month').value = m;
+        renderAll();
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      };
+      el('td', `${Number(s?.recordedBillCount || 0)}/${PROVIDER_ORDER.length}`, tr);
+      const statusTd = el('td', '', tr);
+      const isComplete = Boolean(s?.complete);
+      el(
+        'span',
+        isComplete ? 'Complete ✓' : `Partial (${Number(s?.pendingBillCount || 0)} pending)`,
+        statusTd,
+        isComplete ? 'badge ok' : 'badge warn'
+      );
+      el('td', `Rs. ${money(s?.ownerShareTotal || 0)}`, tr);
+    }
+  }
+}
+
 function renderDashboard() {
   const month = $('month').value || currentCalendarMonth();
+  if (isAuthorizedFather()) {
+    renderFatherDashboard(month);
+    return;
+  }
   const rawBills = state.monthsByKey[month]?.bills || {};
   const bills = normalizeMonthBills(month, rawBills, state.providers, state.monthsByKey);
   const summary = computeHouseholdMonthSummary(month, bills, state.reimbursements, state.providers);
@@ -607,13 +821,35 @@ function renderHistory() {
 }
 
 function renderMembers() {
+  if (isAuthorizedFather()) return;
   const list = $('membersList');
   list.replaceChildren();
   const hh = state.household;
   if (!hh) return;
   $('householdMeta').textContent = `Household ID: ${state.householdId}`;
 
-  const entries = Object.values(hh.members || {});
+  const roleLabels = {
+    owner: 'Owner (Payable)',
+    cousin: 'Cousin (Receivable)',
+    father: 'Father (Viewer · Read-Only)'
+  };
+  const memberMap = new Map();
+  for (const m of Object.values(hh.members || {})) {
+    if (m?.uid) memberMap.set(m.uid, m);
+  }
+  for (const v of state.viewerMembers || []) {
+    if (!v?.viewerUid) continue;
+    memberMap.set(v.viewerUid, {
+      uid: v.viewerUid,
+      email: v.viewerEmail || '',
+      displayName: v.displayName || '',
+      photoURL: v.photoURL || '',
+      role: v.role || 'father',
+      isViewerAccess: true
+    });
+  }
+
+  const entries = [...memberMap.values()];
   for (const m of entries) {
     const row = el('div', '', list, 'member-row');
     const left = el('div', '', row, 'bill-id');
@@ -624,7 +860,7 @@ function renderMembers() {
     }
     const info = el('div', '', left);
     el('strong', m.displayName || m.email || m.uid, info);
-    el('div', `${m.email || ''} · Role: ${m.role === 'owner' ? 'Owner' : 'Cousin'}`, info, 'meta-line');
+    el('div', `${m.email || ''} · Role: ${roleLabels[m.role] || m.role || 'Member'}`, info, 'meta-line');
 
     if (isAuthorizedOwner() && m.uid !== hh.ownerUid) {
       const revBtn = el('button', 'Revoke Access', row, 'danger sm');
@@ -641,7 +877,8 @@ function renderMembers() {
       const row = el('div', '', invEl, 'member-row');
       const left = el('div', '', row);
       el('strong', inv.inviteeEmail, left);
-      el('div', `Status: ${inv.status}`, left, 'meta-line');
+      const rLabel = inv.role === 'father' ? 'Father (Viewer)' : 'Cousin';
+      el('div', `Role: ${rLabel} · Status: ${inv.status}`, left, 'meta-line');
       if (inv.status === 'pending') {
         const delBtn = el('button', 'Cancel Invite', row, 'secondary sm');
         delBtn.type = 'button';
@@ -857,6 +1094,38 @@ $('resetSettingsBtn').onclick = () => {
   renderSettingsForm({ force: true });
 };
 
+function stableViewerSummaryKey(vs) {
+  if (!vs || typeof vs !== 'object') return '';
+  const { updatedAt: _ignored, ...rest } = vs;
+  return JSON.stringify(rest);
+}
+
+async function syncViewerSummaryDoc(hid, month, rawBills, providersMap, allMonthsMap = state.monthsByKey) {
+  if (!hid || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) return null;
+  const viewerSummary = buildOwnerViewerSummary(month, rawBills, providersMap, allMonthsMap);
+  try {
+    await runFirestoreStep(
+      'sync-viewer-summary',
+      `households/${hid}/viewerSummaries/${month}`,
+      () =>
+        setDoc(doc(db, 'households', hid, 'viewerSummaries', month), {
+          ...viewerSummary,
+          updatedAt: serverTimestamp()
+        }),
+      { optional: true }
+    );
+    return { ok: true, viewerSummary };
+  } catch (err) {
+    if (err?.code === 'permission-denied') {
+      console.warn(
+        `[HisabBook][Firestore] viewerSummaries sync skipped for ${month} (deploy updated firestore.rules to enable Father viewer sync).`
+      );
+      return { ok: false, permissionDenied: true, viewerSummary };
+    }
+    throw err;
+  }
+}
+
 $('save').onclick = async () => {
   const errEl = $('settingsError');
   if (!isHouseholdReady()) {
@@ -911,6 +1180,11 @@ $('save').onclick = async () => {
   saveBtn.textContent = 'Saving…';
   setSyncStatus('Saving…');
   try {
+    const monthsToRefresh = new Set([
+      currentCalendarMonth(),
+      $('month').value || currentCalendarMonth(),
+      ...Object.keys(state.monthsByKey)
+    ]);
     await runFirestoreStep('save-household-settings', `households/${state.householdId}/settings/config`, () =>
       Promise.all([
         setDoc(
@@ -924,6 +1198,16 @@ $('save').onclick = async () => {
         })
       ])
     );
+    for (const m of [...monthsToRefresh].filter((k) => /^\d{4}-(0[1-9]|1[0-2])$/.test(k))) {
+      const syncOut = await syncViewerSummaryDoc(
+        state.householdId,
+        m,
+        state.monthsByKey[m]?.bills || {},
+        next,
+        state.monthsByKey
+      );
+      if (syncOut?.permissionDenied) break;
+    }
     state.providers = next;
     if (state.household) state.household.name = newName;
     state.settingsDirty = false;
@@ -943,11 +1227,15 @@ $('save').onclick = async () => {
 };
 
 async function persistSharedMonth(month, billsMap) {
-  if (!isHouseholdReady()) {
-    throw new Error('Cannot save month data before household synchronization completes.');
+  if (!isHouseholdReady() || isAuthorizedFather()) {
+    throw new Error('Cannot save month data without financial household membership.');
   }
   const normalized = normalizeMonthBills(month, billsMap, state.providers, state.monthsByKey);
   const summary = computeHouseholdMonthSummary(month, normalized, state.reimbursements, state.providers);
+  const nextMonthsByKey = {
+    ...state.monthsByKey,
+    [month]: { month, bills: normalized, totals: summary }
+  };
 
   setSyncStatus('Saving…');
   await runFirestoreStep('persist-shared-month', `households/${state.householdId}/months/${month}`, () =>
@@ -962,7 +1250,32 @@ async function persistSharedMonth(month, billsMap) {
       { merge: true }
     )
   );
-  state.monthsByKey[month] = { month, bills: normalized, totals: summary };
+  const primarySync = await syncViewerSummaryDoc(state.householdId, month, normalized, state.providers, nextMonthsByKey);
+  if (!primarySync?.permissionDenied) {
+    const laterMonths = Object.keys(nextMonthsByKey)
+      .filter((m) => m !== month && /^\d{4}-(0[1-9]|1[0-2])$/.test(m))
+      .sort();
+    for (const otherMonth of laterMonths) {
+      const existingVs = state.viewerSummariesByKey[otherMonth];
+      const freshVs = buildOwnerViewerSummary(
+        otherMonth,
+        nextMonthsByKey[otherMonth]?.bills || {},
+        state.providers,
+        nextMonthsByKey
+      );
+      if (!existingVs || stableViewerSummaryKey(existingVs) !== stableViewerSummaryKey(freshVs)) {
+        const syncOut = await syncViewerSummaryDoc(
+          state.householdId,
+          otherMonth,
+          nextMonthsByKey[otherMonth]?.bills || {},
+          state.providers,
+          nextMonthsByKey
+        );
+        if (syncOut?.permissionDenied) break;
+      }
+    }
+  }
+  state.monthsByKey = nextMonthsByKey;
   renderAll();
   setSyncStatus('Synced live');
 }
@@ -1141,9 +1454,18 @@ async function cancelPendingReimbursement(pay) {
   );
 }
 
+if ($('inviteRoleSelect')) {
+  $('inviteRoleSelect').onchange = () => {
+    const isFather = $('inviteRoleSelect').value === 'father';
+    $('inviteEmailLabel').textContent = isFather ? "Father's Google Email" : "Cousin's Google Email";
+    $('inviteEmailInput').placeholder = isFather ? 'father@gmail.com' : 'cousin@gmail.com';
+  };
+}
+
 $('sendInviteBtn').onclick = async () => {
   if (!isAuthorizedOwner()) return;
   const email = $('inviteEmailInput').value.trim().toLowerCase();
+  const inviteRole = $('inviteRoleSelect')?.value === 'father' ? 'father' : 'cousin';
   $('inviteStatus').textContent = '';
   if (!/^[^/\s@]+@[^/\s@]+\.[^/\s@]+$/.test(email)) {
     $('inviteStatus').textContent = 'Enter a valid Google email address.';
@@ -1156,7 +1478,7 @@ $('sendInviteBtn').onclick = async () => {
 
   $('sendInviteBtn').disabled = true;
   try {
-    const codeHash = await sha256Hex(`${state.householdId}:${email}`);
+    const codeHash = await sha256Hex(`${state.householdId}:${email}:${inviteRole}`);
     const payload = {
       householdId: state.householdId,
       householdName: state.household?.name || 'Shared Household',
@@ -1164,16 +1486,21 @@ $('sendInviteBtn').onclick = async () => {
       ownerEmail: state.user.email || '',
       inviteeEmail: email,
       codeHash,
-      role: 'cousin',
+      role: inviteRole,
       status: 'pending',
       createdAt: serverTimestamp()
     };
     await Promise.all([
-      setDoc(doc(db, 'households', state.householdId, 'invitations', email), payload),
-      setDoc(doc(db, 'userInvites', email, 'pending', state.householdId), payload)
+      runFirestoreStep('create-household-invitation', `households/${state.householdId}/invitations/${email}`, () =>
+        setDoc(doc(db, 'households', state.householdId, 'invitations', email), payload)
+      ),
+      runFirestoreStep('create-user-invite', `userInvites/${email}/pending/${state.householdId}`, () =>
+        setDoc(doc(db, 'userInvites', email, 'pending', state.householdId), payload)
+      )
     ]);
     $('inviteEmailInput').value = '';
-    $('inviteStatus').textContent = `Invitation sent to ${email}. Have them sign in with Google on ${location.origin + location.pathname}.`;
+    const roleDesc = inviteRole === 'father' ? 'Father (Read-only Viewer)' : 'Cousin';
+    $('inviteStatus').textContent = `Invitation sent to ${email} as ${roleDesc}. Have them sign in with Google on ${location.origin + location.pathname}.`;
   } catch (err) {
     $('inviteStatus').textContent = err.message;
   } finally {
@@ -1189,18 +1516,25 @@ async function cancelInvitation(inv) {
 }
 
 async function revokeHouseholdMember(member) {
-  if (state.role !== 'owner' || member.uid === state.user?.uid) return;
-  await updateDoc(doc(db, 'households', state.householdId), {
-    memberIds: arrayRemove(member.uid),
-    [`members.${member.uid}`]: deleteField(),
-    updatedAt: serverTimestamp()
-  });
+  if (!isAuthorizedOwner() || member.uid === state.user?.uid) return;
+  const ops = [
+    deleteDoc(doc(db, 'households', state.householdId, 'viewerAccess', member.uid)).catch(() => {}),
+    runFirestoreStep('revoke-household-member', `households/${state.householdId}`, () =>
+      updateDoc(doc(db, 'households', state.householdId), {
+        memberIds: arrayRemove(member.uid),
+        viewerIds: arrayRemove(member.uid),
+        [`members.${member.uid}`]: deleteField(),
+        updatedAt: serverTimestamp()
+      })
+    )
+  ];
+  await Promise.all(ops);
   if (member.email) {
     const email = member.email.toLowerCase();
     await updateDoc(doc(db, 'households', state.householdId, 'invitations', email), { status: 'revoked' }).catch(() => {});
     await deleteDoc(doc(db, 'userInvites', email, 'pending', state.householdId)).catch(() => {});
   }
-  $('notice').textContent = `Removed ${member.email || member.displayName} from household.`;
+  $('notice').textContent = `Removed ${member.email || member.displayName} from household and revoked access immediately.`;
 }
 
 async function acceptHouseholdInvite(inv) {
@@ -1211,22 +1545,42 @@ async function acceptHouseholdInvite(inv) {
   }
   const email = user.email.toLowerCase();
   const hid = inv.householdId;
+  const inviteRole = inv.role === 'father' ? 'father' : 'cousin';
 
   setSyncStatus('Joining household…');
   try {
-    // 1. Add user as cousin while invite status is still 'pending' (enforced by Firestore Rules)
-    await updateDoc(doc(db, 'households', hid), {
-      memberIds: arrayUnion(user.uid),
-      [`members.${user.uid}`]: {
-        uid: user.uid,
-        email: user.email || '',
-        displayName: user.displayName || '',
-        photoURL: user.photoURL || '',
-        role: 'cousin',
-        joinedAt: new Date().toISOString()
-      },
-      updatedAt: serverTimestamp()
-    });
+    if (inviteRole === 'father') {
+      // Father joins ONLY the isolated minimal viewerAccess document (never touches the main household doc)
+      await runFirestoreStep('accept-father-invite', `households/${hid}/viewerAccess/${user.uid}`, () =>
+        setDoc(doc(db, 'households', hid, 'viewerAccess', user.uid), {
+          householdId: hid,
+          householdName: inv.householdName || 'Shared Household',
+          viewerUid: user.uid,
+          viewerEmail: user.email || '',
+          displayName: user.displayName || '',
+          photoURL: user.photoURL || '',
+          role: 'father',
+          status: 'active',
+          joinedAt: new Date().toISOString(),
+          updatedAt: serverTimestamp()
+        })
+      );
+    } else {
+      await runFirestoreStep('accept-cousin-invite', `households/${hid}`, () =>
+        updateDoc(doc(db, 'households', hid), {
+          memberIds: arrayUnion(user.uid),
+          [`members.${user.uid}`]: {
+            uid: user.uid,
+            email: user.email || '',
+            displayName: user.displayName || '',
+            photoURL: user.photoURL || '',
+            role: 'cousin',
+            joinedAt: new Date().toISOString()
+          },
+          updatedAt: serverTimestamp()
+        })
+      );
+    }
 
     // 2. Flip invite status to accepted and point user profile to shared household
     await Promise.all([
@@ -1238,14 +1592,17 @@ async function acceptHouseholdInvite(inv) {
       deleteDoc(doc(db, 'userInvites', email, 'pending', hid)).catch(() => {}),
       setDoc(
         doc(db, 'users', user.uid),
-        { activeHouseholdId: hid, updatedAt: serverTimestamp() },
+        { activeHouseholdId: hid, activeRole: inviteRole, updatedAt: serverTimestamp() },
         { merge: true }
       )
     ]);
 
     state.householdId = hid;
-    attachHouseholdListeners(hid);
-    $('notice').textContent = `Joined "${inv.householdName || 'Shared Household'}" cleanly!`;
+    attachHouseholdListeners(hid, inviteRole === 'father' ? 'viewer' : 'member');
+    $('notice').textContent =
+      inviteRole === 'father'
+        ? `Joined "${inv.householdName || 'Shared Household'}" as Father (Read-only Viewer)!`
+        : `Joined "${inv.householdName || 'Shared Household'}" cleanly!`;
   } catch (err) {
     setSyncStatus('Join failed', true);
     $('notice').textContent = `Could not accept invitation: ${err.message}`;
@@ -1297,6 +1654,9 @@ $('personalForm').onsubmit = async (e) => {
 async function callWorkerApi(payload, opts = {}) {
   const user = auth.currentUser;
   if (!user) throw new Error('Please sign in with Google first');
+  if (!isHouseholdReady() || isAuthorizedFather()) {
+    throw new Error('Only verified Owner or Cousin household members can fetch utility bills.');
+  }
   const base = resolveApiBase();
   const host = window.location.hostname;
   if (!base && !isLocalOrSameOriginApiHost(host)) {
@@ -1305,6 +1665,7 @@ async function callWorkerApi(payload, opts = {}) {
 
   let token = await user.getIdToken();
   const endpoint = `${base}/api/fetch`;
+  const requestBody = { ...payload, householdId: state.householdId };
 
   const doPost = (bearer) =>
     fetch(endpoint, {
@@ -1314,7 +1675,7 @@ async function callWorkerApi(payload, opts = {}) {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${bearer}`
       },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(requestBody)
     });
 
   let res = await doPost(token);
@@ -1766,10 +2127,13 @@ async function backupAndBootstrapOwnerHousehold(user) {
   );
 
   const mergedMonths = collectLegacyMonths(personalMonths, localRecords, providers);
+  const normalizedMonthsByKey = {};
 
-  for (const [m, rawBills] of Object.entries(mergedMonths)) {
-    const normalized = normalizeMonthBills(m, rawBills, providers, {});
+  for (const m of Object.keys(mergedMonths).sort()) {
+    const rawBills = mergedMonths[m];
+    const normalized = normalizeMonthBills(m, rawBills, providers, normalizedMonthsByKey);
     const summary = computeHouseholdMonthSummary(m, normalized, [], providers);
+    normalizedMonthsByKey[m] = { month: m, bills: normalized, totals: summary };
     await runFirestoreStep('migrate-household-month', `households/${hid}/months/${m}`, () =>
       setDoc(doc(db, 'households', hid, 'months', m), {
         month: m,
@@ -1778,12 +2142,18 @@ async function backupAndBootstrapOwnerHousehold(user) {
         updatedAt: serverTimestamp()
       })
     );
+    await syncViewerSummaryDoc(hid, m, normalized, providers, normalizedMonthsByKey);
+  }
+
+  const curMonth = currentCalendarMonth();
+  if (!normalizedMonthsByKey[curMonth]) {
+    await syncViewerSummaryDoc(hid, curMonth, {}, providers, normalizedMonthsByKey);
   }
 
   await runFirestoreStep('set-active-household', `users/${uid}`, () =>
     setDoc(
       doc(db, 'users', uid),
-      { activeHouseholdId: hid, updatedAt: serverTimestamp() },
+      { activeHouseholdId: hid, activeRole: 'owner', updatedAt: serverTimestamp() },
       { merge: true }
     )
   );
@@ -1805,34 +2175,224 @@ function handleListenerError(label, path, err) {
   $('notice').textContent = `Firestore listener failed on ${path} (${code}): ${msg}`;
 }
 
-function attachHouseholdListeners(hid) {
+function attachHouseholdListeners(hid, mode = 'member') {
   for (const unsub of state.householdUnsubs) unsub();
   state.householdUnsubs = [];
   state.householdReady = false;
+  state.viewerSummariesByKey = {};
+  state.viewerMembers = [];
 
+  if (mode === 'viewer') {
+    const uid = state.user?.uid;
+    if (!uid) return;
+    let vsUnsub = null;
+    const clearViewerSummaryListener = () => {
+      if (vsUnsub) {
+        vsUnsub();
+        vsUnsub = null;
+      }
+      state.viewerSummariesByKey = {};
+    };
+
+    const accessPath = `households/${hid}/viewerAccess/${uid}`;
+    const accessUnsub = onSnapshot(
+      doc(db, 'households', hid, 'viewerAccess', uid),
+      (snap) => {
+        const data = snap.exists() ? snap.data() : null;
+        if (!data || data.role !== 'father' || data.status !== 'active') {
+          clearViewerSummaryListener();
+          state.household = null;
+          state.householdId = '';
+          state.role = 'unknown';
+          state.householdReady = false;
+          setSyncStatus('Access revoked or unverified', true);
+          $('notice').textContent = 'Your viewer access to this household is unavailable or was revoked by the owner.';
+          renderAll();
+          return;
+        }
+
+        state.household = { name: data.householdName || 'Shared Household' };
+        state.role = 'father';
+        state.householdReady = true;
+        state.providers = structuredClone(DEFAULT_PROVIDERS);
+        state.monthsByKey = {};
+        state.reimbursements = [];
+        state.history = [];
+        state.invitations = [];
+
+        if (!vsUnsub) {
+          const vsPath = `households/${hid}/viewerSummaries`;
+          vsUnsub = onSnapshot(
+            collection(db, 'households', hid, 'viewerSummaries'),
+            (vsSnap) => {
+              const next = {};
+              vsSnap.forEach((d) => {
+                next[d.id] = d.data();
+              });
+              state.viewerSummariesByKey = next;
+              renderAll();
+              setSyncStatus('Synced live');
+            },
+            (err) => {
+              if (err?.code === 'permission-denied') {
+                state.householdReady = false;
+                state.role = 'unknown';
+                state.viewerSummariesByKey = {};
+              }
+              handleListenerError('viewerSummaries', vsPath, err);
+              renderAll();
+            }
+          );
+        }
+
+        renderAll();
+        setSyncStatus('Synced live');
+      },
+      (err) => {
+        clearViewerSummaryListener();
+        state.household = null;
+        state.householdReady = false;
+        state.role = 'unknown';
+        handleListenerError('viewerAccess', accessPath, err);
+        renderAll();
+      }
+    );
+
+    state.householdUnsubs.push(() => {
+      clearViewerSummaryListener();
+      accessUnsub();
+    });
+    return;
+  }
+
+  let activeSubMode = null;
+  let subUnsubs = [];
   let invUnsub = null;
+
+  const clearRoleSubListeners = () => {
+    for (const unsub of subUnsubs) unsub();
+    subUnsubs = [];
+    if (invUnsub) {
+      invUnsub();
+      invUnsub = null;
+    }
+    state.invitations = [];
+    state.viewerMembers = [];
+    activeSubMode = null;
+  };
+
+  const attachMemberSubListeners = () => {
+    if (activeSubMode === 'member') return;
+    clearRoleSubListeners();
+    activeSubMode = 'member';
+
+    const cfgPath = `households/${hid}/settings/config`;
+    const cfgUnsub = onSnapshot(
+      doc(db, 'households', hid, 'settings', 'config'),
+      (snap) => {
+        if (snap.exists()) {
+          state.providers = snap.data()?.providers || structuredClone(DEFAULT_PROVIDERS);
+          renderAll();
+        }
+      },
+      (err) => handleListenerError('settings', cfgPath, err)
+    );
+
+    const monthsPath = `households/${hid}/months`;
+    const monthsUnsub = onSnapshot(
+      collection(db, 'households', hid, 'months'),
+      (snap) => {
+        const next = {};
+        snap.forEach((d) => {
+          next[d.id] = d.data();
+        });
+        state.monthsByKey = next;
+        renderAll();
+      },
+      (err) => handleListenerError('months', monthsPath, err)
+    );
+
+    const reimbPath = `households/${hid}/reimbursements`;
+    const reimbUnsub = onSnapshot(
+      collection(db, 'households', hid, 'reimbursements'),
+      (snap) => {
+        const list = [];
+        snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
+        state.reimbursements = list;
+        renderAll();
+      },
+      (err) => handleListenerError('reimbursements', reimbPath, err)
+    );
+
+    const histPath = `households/${hid}/history`;
+    const histUnsub = onSnapshot(
+      query(collection(db, 'households', hid, 'history'), orderBy('recordedAt', 'desc'), limit(40)),
+      (snap) => {
+        const list = [];
+        snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
+        state.history = list;
+        renderHistory();
+      },
+      (err) => handleListenerError('history', histPath, err)
+    );
+
+    const viewersPath = `households/${hid}/viewerAccess`;
+    const viewersUnsub = onSnapshot(
+      collection(db, 'households', hid, 'viewerAccess'),
+      (snap) => {
+        const list = [];
+        snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
+        state.viewerMembers = list;
+        renderMembers();
+      },
+      (err) => console.warn(`[HisabBook][Listener] viewerAccess (${viewersPath}):`, err?.code, err?.message)
+    );
+
+    const vsMemberPath = `households/${hid}/viewerSummaries`;
+    const vsMemberUnsub = onSnapshot(
+      collection(db, 'households', hid, 'viewerSummaries'),
+      (snap) => {
+        const next = {};
+        snap.forEach((d) => {
+          next[d.id] = d.data();
+        });
+        state.viewerSummariesByKey = next;
+      },
+      (err) => console.warn(`[HisabBook][Listener] viewerSummaries (${vsMemberPath}):`, err?.code, err?.message)
+    );
+
+    subUnsubs.push(cfgUnsub, monthsUnsub, reimbUnsub, histUnsub, viewersUnsub, vsMemberUnsub);
+  };
+
   const hhPath = `households/${hid}`;
   const hhUnsub = onSnapshot(
     doc(db, 'households', hid),
     (snap) => {
       if (!snap.exists()) {
+        clearRoleSubListeners();
         state.household = null;
         state.householdId = '';
         state.role = 'unknown';
         state.householdReady = false;
+        state.viewerSummariesByKey = {};
         setSyncStatus('Household missing', true);
         renderAll();
         return;
       }
       const data = snap.data();
-      const resolvedRole = resolveHouseholdRole(data, state.user?.uid, state.user?.email);
-      const isMember = (data?.memberIds || []).includes(state.user?.uid) || data?.ownerUid === state.user?.uid;
-      if (!isMember || resolvedRole === 'unknown') {
+      const uid = state.user?.uid;
+      const resolvedRole = resolveHouseholdRole(data, uid, state.user?.email);
+      const isMember = (data?.memberIds || []).includes(uid) || data?.ownerUid === uid;
+
+      if (!isMember || (resolvedRole !== 'owner' && resolvedRole !== 'cousin')) {
+        clearRoleSubListeners();
         state.household = null;
         state.householdId = '';
         state.role = 'unknown';
         state.householdReady = false;
-        setSyncStatus('Access unverified', true);
+        state.viewerSummariesByKey = {};
+        setSyncStatus('Access revoked or unverified', true);
+        $('notice').textContent = 'Your access to this household is unavailable or was revoked by the owner.';
         renderAll();
         return;
       }
@@ -1841,7 +2401,8 @@ function attachHouseholdListeners(hid) {
       state.role = resolvedRole;
       state.householdReady = true;
 
-      if (state.role === 'owner' && !invUnsub) {
+      attachMemberSubListeners();
+      if (resolvedRole === 'owner' && !invUnsub) {
         const invPath = `households/${hid}/invitations`;
         invUnsub = onSnapshot(
           collection(db, 'households', hid, 'invitations'),
@@ -1853,74 +2414,29 @@ function attachHouseholdListeners(hid) {
           },
           (err) => console.warn(`[HisabBook][Listener] invitations (${invPath}):`, err?.code, err?.message)
         );
-        state.householdUnsubs.push(invUnsub);
-      } else if (state.role !== 'owner' && invUnsub) {
+      } else if (resolvedRole !== 'owner' && invUnsub) {
         invUnsub();
         invUnsub = null;
         state.invitations = [];
       }
+
       renderAll();
       setSyncStatus('Synced live');
     },
     (err) => {
+      clearRoleSubListeners();
       state.householdReady = false;
       state.role = 'unknown';
+      state.viewerSummariesByKey = {};
       handleListenerError('household', hhPath, err);
       renderAll();
     }
   );
 
-  const cfgPath = `households/${hid}/settings/config`;
-  const cfgUnsub = onSnapshot(
-    doc(db, 'households', hid, 'settings', 'config'),
-    (snap) => {
-      if (snap.exists()) {
-        state.providers = snap.data()?.providers || structuredClone(DEFAULT_PROVIDERS);
-        renderAll();
-      }
-    },
-    (err) => handleListenerError('settings', cfgPath, err)
-  );
-
-  const monthsPath = `households/${hid}/months`;
-  const monthsUnsub = onSnapshot(
-    collection(db, 'households', hid, 'months'),
-    (snap) => {
-      const next = {};
-      snap.forEach((d) => {
-        next[d.id] = d.data();
-      });
-      state.monthsByKey = next;
-      renderAll();
-    },
-    (err) => handleListenerError('months', monthsPath, err)
-  );
-
-  const reimbPath = `households/${hid}/reimbursements`;
-  const reimbUnsub = onSnapshot(
-    collection(db, 'households', hid, 'reimbursements'),
-    (snap) => {
-      const list = [];
-      snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
-      state.reimbursements = list;
-      renderAll();
-    },
-    (err) => handleListenerError('reimbursements', reimbPath, err)
-  );
-
-  const histPath = `households/${hid}/history`;
-  const histUnsub = onSnapshot(
-    query(collection(db, 'households', hid, 'history'), orderBy('recordedAt', 'desc'), limit(40)),
-    (snap) => {
-      const list = [];
-      snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
-      state.history = list;
-      renderHistory();
-    },
-    (err) => handleListenerError('history', histPath, err)
-  );
-
-  state.householdUnsubs.push(hhUnsub, cfgUnsub, monthsUnsub, reimbUnsub, histUnsub);
+  state.householdUnsubs.push(() => {
+    clearRoleSubListeners();
+    hhUnsub();
+  });
 }
 
 function attachPersonalListeners(user) {
@@ -2012,11 +2528,17 @@ async function repairOwnerHouseholdIfNeeded(user, hhDoc) {
 
   if (!cfgSnap.exists() || !hasAnySavedAccount) {
     const [oldCfgSnap, androidAccSnap] = await Promise.all([
-      runFirestoreStep('read-legacy-settings-for-restore', `users/${uid}/settings/config`, () =>
-        getDoc(doc(db, 'users', uid, 'settings', 'config'))
+      runFirestoreStep(
+        'read-legacy-settings-for-restore',
+        `users/${uid}/settings/config`,
+        () => getDoc(doc(db, 'users', uid, 'settings', 'config')),
+        { optional: true }
       ).catch(() => null),
-      runFirestoreStep('read-android-utility-accounts', `households/${hid}/utilityAccounts`, () =>
-        getDocs(collection(db, 'households', hid, 'utilityAccounts'))
+      runFirestoreStep(
+        'read-android-utility-accounts',
+        `households/${hid}/utilityAccounts`,
+        () => getDocs(collection(db, 'households', hid, 'utilityAccounts')),
+        { optional: true }
       ).catch(() => null)
     ]);
 
@@ -2047,10 +2569,17 @@ async function repairOwnerHouseholdIfNeeded(user, hhDoc) {
   const existingMonthsSnap = await runFirestoreStep('read-household-months-for-restore', `households/${hid}/months`, () =>
     getDocs(collection(db, 'households', hid, 'months'))
   );
-  const existingMonthIds = new Set(existingMonthsSnap.docs.map((d) => d.id));
-  if (existingMonthIds.size === 0 || localRecords !== null) {
-    const oldMonthsSnap = await runFirestoreStep('read-legacy-user-months-for-restore', `users/${uid}/months`, () =>
-      getDocs(collection(db, 'users', uid, 'months'))
+  const existingMonthsByKey = {};
+  existingMonthsSnap.docs.forEach((d) => {
+    existingMonthsByKey[d.id] = d.data();
+  });
+
+  if (Object.keys(existingMonthsByKey).length === 0 || localRecords !== null) {
+    const oldMonthsSnap = await runFirestoreStep(
+      'read-legacy-user-months-for-restore',
+      `users/${uid}/months`,
+      () => getDocs(collection(db, 'users', uid, 'months')),
+      { optional: true }
     ).catch(() => null);
     const personalMonths = {};
     if (oldMonthsSnap) {
@@ -2060,9 +2589,10 @@ async function repairOwnerHouseholdIfNeeded(user, hhDoc) {
     }
     const legacyMonths = collectLegacyMonths(personalMonths, localRecords, effectiveProviders);
     for (const [m, rawBills] of Object.entries(legacyMonths)) {
-      if (existingMonthIds.has(m)) continue;
-      const normalized = normalizeMonthBills(m, rawBills, effectiveProviders, {});
+      if (existingMonthsByKey[m]) continue;
+      const normalized = normalizeMonthBills(m, rawBills, effectiveProviders, existingMonthsByKey);
       const summary = computeHouseholdMonthSummary(m, normalized, [], effectiveProviders);
+      existingMonthsByKey[m] = { month: m, bills: normalized, totals: summary };
       await runFirestoreStep('restore-household-month', `households/${hid}/months/${m}`, () =>
         setDoc(doc(db, 'households', hid, 'months', m), {
           month: m,
@@ -2071,6 +2601,31 @@ async function repairOwnerHouseholdIfNeeded(user, hhDoc) {
           updatedAt: serverTimestamp()
         })
       );
+    }
+  }
+
+  // Backfill or refresh restricted Father viewer summaries for recorded months + current month
+  const vsSnap = await runFirestoreStep(
+    'read-viewer-summaries-for-sync',
+    `households/${hid}/viewerSummaries`,
+    () => getDocs(collection(db, 'households', hid, 'viewerSummaries')),
+    { optional: true }
+  ).catch(() => null);
+  const existingSummariesById = {};
+  if (vsSnap) {
+    vsSnap.docs.forEach((d) => {
+      existingSummariesById[d.id] = d.data();
+    });
+    const syncTargets = new Set([currentCalendarMonth(), ...Object.keys(existingMonthsByKey)]);
+    for (const m of [...syncTargets].sort()) {
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(m)) continue;
+      const rawBills = existingMonthsByKey[m]?.bills || {};
+      const freshVs = buildOwnerViewerSummary(m, rawBills, effectiveProviders, existingMonthsByKey);
+      const prevVs = existingSummariesById[m];
+      if (!prevVs || stableViewerSummaryKey(prevVs) !== stableViewerSummaryKey(freshVs)) {
+        const syncOut = await syncViewerSummaryDoc(hid, m, rawBills, effectiveProviders, existingMonthsByKey);
+        if (syncOut?.permissionDenied) break;
+      }
     }
   }
 
@@ -2088,6 +2643,7 @@ async function resolveUserHousehold(user) {
 
   const userSnap = await runFirestoreStep('read-user-profile', userPath, () => getDoc(userRef));
   const preferredHid = userSnap.exists() ? userSnap.data()?.activeHouseholdId || '' : '';
+  const preferredRole = userSnap.exists() ? userSnap.data()?.activeRole || '' : '';
 
   await runFirestoreStep('upsert-user-profile', userPath, () =>
     setDoc(
@@ -2110,8 +2666,11 @@ async function resolveUserHousehold(user) {
   docs = hhSnap.docs;
 
   if (!docs.length) {
-    const byOwnerSnap = await runFirestoreStep('query-households-by-owner', `households[ownerUid == ${uid}]`, () =>
-      getDocs(query(collection(db, 'households'), where('ownerUid', '==', uid)))
+    const byOwnerSnap = await runFirestoreStep(
+      'query-households-by-owner',
+      `households[ownerUid == ${uid}]`,
+      () => getDocs(query(collection(db, 'households'), where('ownerUid', '==', uid))),
+      { optional: true }
     ).catch((err) => {
       if (err?.code === 'permission-denied') {
         console.warn('[HisabBook][Firestore] Fallback ownerUid query skipped (permission-denied)');
@@ -2125,8 +2684,11 @@ async function resolveUserHousehold(user) {
   }
 
   if (!docs.length) {
-    const detSnap = await runFirestoreStep('read-deterministic-household', `households/hh_${uid}`, () =>
-      getDoc(doc(db, 'households', `hh_${uid}`))
+    const detSnap = await runFirestoreStep(
+      'read-deterministic-household',
+      `households/hh_${uid}`,
+      () => getDoc(doc(db, 'households', `hh_${uid}`)),
+      { optional: true }
     ).catch((err) => {
       if (err?.code === 'permission-denied') {
         console.warn('[HisabBook][Firestore] Deterministic household probe skipped (permission-denied)');
@@ -2147,21 +2709,38 @@ async function resolveUserHousehold(user) {
         ownerDocs.find((d) => d.id === preferredHid) ||
         ownerDocs[0];
       await repairOwnerHouseholdIfNeeded(user, chosen);
-      if (preferredHid !== chosen.id) {
+      if (preferredHid !== chosen.id || preferredRole !== 'owner') {
         await runFirestoreStep('set-active-household', userPath, () =>
-          setDoc(userRef, { activeHouseholdId: chosen.id, updatedAt: serverTimestamp() }, { merge: true })
+          setDoc(userRef, { activeHouseholdId: chosen.id, activeRole: 'owner', updatedAt: serverTimestamp() }, { merge: true })
         );
       }
-      return chosen.id;
+      return { hid: chosen.id, mode: 'member' };
     }
 
     const cousinDocs = docs.filter((d) => resolveHouseholdRole(d.data(), uid, user.email) === 'cousin');
     if (cousinDocs.length > 0) {
       const chosen = cousinDocs.find((d) => d.id === preferredHid) || cousinDocs[0];
-      return chosen.id;
+      return { hid: chosen.id, mode: 'member' };
     }
 
-    return docs[0].id;
+    return { hid: docs[0].id, mode: 'member' };
+  }
+
+  // Father (Viewer) uses isolated viewerAccess/{uid} doc rather than reading the main household doc
+  if (preferredHid) {
+    const accessSnap = await runFirestoreStep(
+      'read-viewer-access',
+      `households/${preferredHid}/viewerAccess/${uid}`,
+      () => getDoc(doc(db, 'households', preferredHid, 'viewerAccess', uid)),
+      { optional: true }
+    ).catch((err) => {
+      if (err?.code === 'permission-denied') return null;
+      throw err;
+    });
+    const accessData = accessSnap?.exists?.() ? accessSnap.data() : null;
+    if (accessData && accessData.role === 'father' && accessData.status === 'active') {
+      return { hid: preferredHid, mode: 'viewer' };
+    }
   }
 
   if (user.email && user.emailVerified) {
@@ -2171,11 +2750,16 @@ async function resolveUserHousehold(user) {
     );
     const hasPending = invSnap.docs.some((d) => d.data()?.status === 'pending');
     if (hasPending) {
-      return '';
+      return { hid: '', mode: 'none' };
     }
   }
 
-  return backupAndBootstrapOwnerHousehold(user);
+  if (preferredRole === 'father' && preferredHid) {
+    return { hid: '', mode: 'none', revokedViewer: true };
+  }
+
+  const newHid = await backupAndBootstrapOwnerHousehold(user);
+  return { hid: newHid, mode: 'member' };
 }
 
 async function initializeUserHousehold(user, attempt = 1) {
@@ -2184,10 +2768,15 @@ async function initializeUserHousehold(user, attempt = 1) {
   setSyncStatus('Connecting household…');
   applyRoleTheme();
   try {
-    const hid = await resolveUserHousehold(user);
-    state.householdId = hid;
-    if (hid) {
-      attachHouseholdListeners(hid);
+    const resolved = await resolveUserHousehold(user);
+    state.householdId = resolved.hid || '';
+    if (resolved.hid) {
+      attachHouseholdListeners(resolved.hid, resolved.mode || 'member');
+    } else if (resolved.revokedViewer) {
+      state.household = null;
+      setSyncStatus('Viewer access revoked', true);
+      $('notice').textContent = 'Your Father (Viewer) access to the shared household was revoked or is no longer active.';
+      renderAll();
     } else {
       state.household = null;
       setSyncStatus('Pending invitation');
@@ -2225,8 +2814,24 @@ $('installBtn').onclick = async () => {
 
 function formatAuthError(err) {
   if (!err) return '';
-  if (err.code === 'auth/unauthorized-domain') {
+  const code = err.code || '';
+  if (code === 'auth/unauthorized-domain') {
     return `Domain not authorized in Firebase Auth. Add "${window.location.hostname}" to Firebase Authorized Domains (Origin: ${window.location.origin}).`;
+  }
+  if (code === 'auth/web-storage-unsupported') {
+    return 'Browser cookies or web storage are blocked. Enable cookies/site data for this site (or exit Private mode) and try Google Sign-In again.';
+  }
+  if (code === 'auth/popup-blocked') {
+    return 'Sign-in popup was blocked by your browser. Allow popups for this site or retry to use redirect sign-in.';
+  }
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return 'Google Sign-In popup closed before finishing. If your mobile browser blocks cross-site popups, disable strict tracking prevention or open in Chrome.';
+  }
+  if (code === 'auth/internal-error') {
+    return 'Browser privacy/cookie settings prevented Google Sign-In from completing (auth/internal-error). Allow cross-site cookies/popups for this site or open in Chrome/installed PWA.';
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'Network error while contacting Google/Firebase Auth. Check your connection and disable content blockers on firebaseapp.com / googleapis.com.';
   }
   return err.message || String(err);
 }
@@ -2247,10 +2852,16 @@ $('signInBtn').onclick = async () => {
   btn.disabled = true;
   btn.textContent = 'Signing in…';
   try {
+    await authPersistenceReady;
+    if (navigator.cookieEnabled === false) {
+      $('authError').textContent = 'Cookies appear disabled in this browser. Enable cookies/site data to keep your Google session signed in.';
+    }
     await signInWithPopup(auth, googleProvider);
   } catch (err) {
-    if (err.code === 'auth/popup-blocked' || err.code === 'auth/operation-not-supported-in-this-environment') {
+    if (err?.code === 'auth/popup-blocked' || err?.code === 'auth/operation-not-supported-in-this-environment') {
+      safeSessionSet('hb.authRedirectPending', '1');
       await signInWithRedirect(auth, googleProvider).catch((e) => {
+        safeSessionRemove('hb.authRedirectPending');
         $('authError').textContent = formatAuthError(e);
       });
     } else {
@@ -2264,9 +2875,20 @@ $('signInBtn').onclick = async () => {
 
 $('signOutBtn').onclick = () => signOut(auth);
 
-getRedirectResult(auth).catch((err) => {
-  if (err?.message) $('authError').textContent = formatAuthError(err);
-});
+authPersistenceReady
+  .then(() => getRedirectResult(auth))
+  .then((res) => {
+    const hadPendingRedirect = safeSessionGet('hb.authRedirectPending') === '1';
+    safeSessionRemove('hb.authRedirectPending');
+    if (!res?.user && hadPendingRedirect && !auth.currentUser) {
+      $('authError').textContent =
+        'Google redirect sign-in could not restore session storage in this browser (common when third-party cookies or tracking protection block firebaseapp.com). Allow cookies/popups for this site or open in Chrome.';
+    }
+  })
+  .catch((err) => {
+    safeSessionRemove('hb.authRedirectPending');
+    if (err?.message) $('authError').textContent = formatAuthError(err);
+  });
 
 onAuthStateChanged(auth, async (user) => {
   for (const unsub of state.householdUnsubs) unsub();
@@ -2282,19 +2904,25 @@ onAuthStateChanged(auth, async (user) => {
     state.householdReady = false;
     state.providers = structuredClone(DEFAULT_PROVIDERS);
     state.monthsByKey = {};
+    state.viewerSummariesByKey = {};
+    state.viewerMembers = [];
     state.reimbursements = [];
     state.invitations = [];
     state.pendingInvitesForMe = [];
     state.history = [];
     state.personalExpenses = [];
-    document.body.classList.remove('theme-cousin');
+    document.body.classList.remove('theme-cousin', 'theme-father');
     $('authView').hidden = false;
     $('appView').hidden = true;
     $('userBar').hidden = true;
+    if (authPersistenceNote && !$('authError').textContent) {
+      $('authError').textContent = authPersistenceNote;
+    }
     updateLocalMigrationHint();
     return;
   }
 
+  safeSessionRemove('hb.authRedirectPending');
   $('authView').hidden = true;
   $('appView').hidden = false;
   $('userBar').hidden = false;
@@ -2310,6 +2938,6 @@ onAuthStateChanged(auth, async (user) => {
   await initializeUserHousehold(user);
 });
 
-if ('serviceWorker' in navigator) {
+if ('serviceWorker' in navigator && window.isSecureContext) {
   navigator.serviceWorker.register('./sw.js').catch(() => {});
 }

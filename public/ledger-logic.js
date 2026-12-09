@@ -59,6 +59,9 @@ export function stripSensitive(obj) {
 
 export function resolveHouseholdRole(hh, uid, email = '') {
   if (!hh || !uid) return 'unknown';
+  if (hh.viewerUid === uid && hh.role === 'father' && hh.status === 'active') {
+    return 'father';
+  }
   if (hh.ownerUid && hh.ownerUid === uid) return 'owner';
 
   const memberRole = String(hh.members?.[uid]?.role || hh.memberRoles?.[uid] || '').toLowerCase();
@@ -68,15 +71,35 @@ export function resolveHouseholdRole(hh, uid, email = '') {
       return 'owner';
     }
     if (cleanEmail && String(hh.ownerEmail || '').trim().toLowerCase() === cleanEmail) return 'owner';
+
+    const hasExplicitLegacyOwner = Boolean(
+      (typeof hh.ownerId === 'string' && hh.ownerId) ||
+        (typeof hh.createdBy === 'string' && hh.createdBy) ||
+        (typeof hh.createdByUid === 'string' && hh.createdByUid) ||
+        (typeof hh.adminUid === 'string' && hh.adminUid) ||
+        (typeof hh.ownerEmail === 'string' && hh.ownerEmail.trim())
+    );
+    if (hasExplicitLegacyOwner) return 'unknown';
+
     if (memberRole === 'owner' || memberRole === 'admin') return 'owner';
-    if (Array.isArray(hh.memberIds) && hh.memberIds.length === 1 && hh.memberIds[0] === uid) {
+    if (
+      Array.isArray(hh.memberIds) &&
+      hh.memberIds.length === 1 &&
+      hh.memberIds[0] === uid &&
+      (!hh.members || typeof hh.members !== 'object' || Object.keys(hh.members).length <= 1)
+    ) {
       return 'owner';
     }
     return 'unknown';
   }
 
-  if (memberRole === 'cousin') return 'cousin';
-  if (hh.ownerUid !== uid && Array.isArray(hh.memberIds) && hh.memberIds.includes(uid)) {
+  const isFinancialMember = Array.isArray(hh.memberIds) && hh.memberIds.includes(uid);
+  const isViewer = Array.isArray(hh.viewerIds) && hh.viewerIds.includes(uid);
+
+  if (!isFinancialMember && (isViewer || memberRole === 'father')) {
+    return 'father';
+  }
+  if (memberRole === 'cousin' || isFinancialMember) {
     return 'cousin';
   }
   return 'unknown';
@@ -352,3 +375,54 @@ export function validateNewReimbursement({
   }
   return { ok: true, amount: num };
 }
+
+export function buildOwnerViewerSummary(month, rawBills = {}, providersMap = {}, monthsByKey = {}) {
+  const providers = getOrderedProviders(providersMap);
+  const bills = normalizeMonthBills(month, rawBills, providersMap, monthsByKey);
+  // Always compute with empty reimbursements so payment/confirmation state never alters Father's view
+  const summary = computeHouseholdMonthSummary(month, bills, [], providersMap);
+
+  const items = {};
+  const missingProviders = [];
+
+  for (const p of providers) {
+    const b = bills[p.id];
+    const hasBill = Boolean(b && Number.isFinite(b.amount) && b.amount > 0);
+    const isDuplicate = Boolean(hasBill && b.duplicateOf);
+    const available = Boolean(hasBill && !isDuplicate);
+
+    if (!hasBill) {
+      missingProviders.push(p.id);
+    }
+
+    const rawInvMonth = hasBill ? String(b.invoiceMonth || month) : '';
+    const cleanInvMonth = /^\d{4}-(0[1-9]|1[0-2])$/.test(rawInvMonth) ? rawInvMonth : hasBill ? month : '';
+    const rawDupOf = isDuplicate ? String(b.duplicateOf) : '';
+    const cleanDupOf = /^\d{4}-(0[1-9]|1[0-2])$/.test(rawDupOf) ? rawDupOf : '';
+    const cleanDue = hasBill ? String(b.due || '').slice(0, 32) : '';
+
+    items[p.id] = {
+      id: p.id,
+      name: p.name,
+      available,
+      isDuplicate,
+      duplicateOf: cleanDupOf,
+      ownerShare: hasBill ? b.ownerShare : p.ownerShare,
+      ownerShareAmount: available ? roundPkr(b.ownerShareAmount) : null,
+      invoiceMonth: cleanInvMonth,
+      due: cleanDue
+    };
+  }
+
+  return {
+    month,
+    ownerShareTotal: summary.ownerShareTotal,
+    recordedBillCount: summary.recordedBillCount,
+    pendingBillCount: summary.pendingBillCount,
+    duplicateCount: summary.duplicateCount,
+    complete: summary.complete,
+    missingProviders,
+    items
+  };
+}
+
