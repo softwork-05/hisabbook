@@ -12,6 +12,11 @@
       --bg: #f1f6f3;
       --surface: #ffffff;
       --surface-muted: #f6faf8;
+      --input-bg: #ffffff;
+      --input-border: #8fb3a3;
+      --readonly-bg: #eef3f0;
+      --focus-border: #059669;
+      --focus-ring: rgba(5, 150, 105, .24);
       --brand: #065f46;
       --brand-strong: #044735;
       --brand-soft: #e6f4ee;
@@ -33,6 +38,8 @@
     body.theme-cousin {
       --bg: #f0f5fc;
       --surface-muted: #f5f8fe;
+      --input-border: #93b0df;
+      --readonly-bg: #eaeff9;
       --brand: #1d4ed8;
       --brand-strong: #1e40af;
       --brand-soft: #e0edff;
@@ -40,6 +47,43 @@
       --border: #d3e0f4;
       --ink: #11203d;
       --ink-muted: #4b5d82;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0c1613;
+        --surface: #13221d;
+        --surface-muted: #192b25;
+        --input-bg: #0f1b17;
+        --input-border: #3a6354;
+        --readonly-bg: #182621;
+        --focus-border: #10b981;
+        --focus-ring: rgba(16, 185, 129, .28);
+        --ink: #e9f3ee;
+        --ink-muted: #a4bfb3;
+        --border: #264037;
+        --brand-soft: #14382c;
+        --ok: #6ee7b7;
+        --ok-bg: #113528;
+        --warn: #fbbf24;
+        --warn-bg: #362709;
+        --danger: #fca5a5;
+        --danger-bg: #3b1414;
+        --info: #93c5fd;
+        --info-bg: #16294a;
+        --shadow: 0 4px 16px rgba(0, 0, 0, .35);
+      }
+      body.theme-cousin {
+        --bg: #0b1324;
+        --surface: #121e36;
+        --surface-muted: #182745;
+        --input-bg: #0e182c;
+        --input-border: #3b588c;
+        --readonly-bg: #16233b;
+        --border: #263b63;
+        --ink: #e8effc;
+        --ink-muted: #9fb3d9;
+        --brand-soft: #1a3363;
+      }
     }
     * { box-sizing: border-box; }
     body {
@@ -206,16 +250,40 @@
     }
     button, input, select {
       font: inherit;
-      border: 1px solid var(--border);
+      border: 1.5px solid var(--input-border);
       border-radius: 10px;
-      padding: 10px 12px;
-      min-height: 42px;
+      padding: 10px 14px;
+      min-height: 44px;
+      transition: border-color .15s ease, box-shadow .15s ease, background-color .15s ease;
     }
     input, select {
       width: 100%;
-      background: #fff;
+      background: var(--input-bg);
       color: var(--ink);
+      cursor: text;
+      -webkit-appearance: none;
+      appearance: none;
     }
+    input::placeholder { color: var(--ink-muted); opacity: .75; }
+    input:focus, input:focus-visible, select:focus, select:focus-visible {
+      outline: none;
+      border-color: var(--focus-border);
+      box-shadow: 0 0 0 3px var(--focus-ring);
+    }
+    input:disabled, input[readonly], select:disabled {
+      background: var(--readonly-bg);
+      color: var(--ink-muted);
+      border-style: dashed;
+      cursor: not-allowed;
+      opacity: .85;
+    }
+    .input-with-toggle {
+      display: flex;
+      gap: 8px;
+      align-items: stretch;
+    }
+    .input-with-toggle input { flex: 1; min-width: 0; }
+    .input-with-toggle button { flex: none; min-width: 68px; }
     button {
       background: var(--brand);
       border-color: var(--brand);
@@ -229,9 +297,9 @@
     }
     button:hover:not(:disabled) { background: var(--brand-strong); }
     button.secondary {
-      background: #fff;
+      background: var(--surface);
       color: var(--brand);
-      border-color: var(--border);
+      border-color: var(--input-border);
     }
     button.secondary:hover:not(:disabled) { background: var(--surface-muted); }
     button.danger {
@@ -431,20 +499,44 @@
       .settings-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
     .settings-group {
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 14px;
+      border: 1.5px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
       background: var(--surface-muted);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
     }
-    .settings-group h4 { margin: 0 0 8px; font-size: 15px; }
+    .settings-card-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .settings-group h4 { margin: 0; font-size: 15px; display: flex; align-items: center; gap: 8px; }
     .share-pair {
       display: grid;
       grid-template-columns: 1fr 1fr;
-      gap: 8px;
+      gap: 10px;
+      margin-top: 2px;
+    }
+    .settings-actions {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+      margin-top: 12px;
+    }
+    .settings-actions button#save { min-width: 180px; }
+    @media (max-width: 520px) {
+      .settings-actions button { width: 100%; }
+      .share-pair { grid-template-columns: 1fr; }
     }
     dialog {
       width: calc(100% - 24px);
       max-width: 440px;
+      background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 18px;
       padding: 20px;
@@ -685,14 +777,18 @@
               Account numbers and share percentages sync across both authorized household members. Owner + Cousin percentages must total 100%. Passwords and CAPTCHA tokens are never stored in Firestore or GitHub.
             </div>
           </div>
+          <span id="settingsRolePill" class="badge"></span>
         </div>
-        <div style="margin-top:10px;max-width:420px">
+        <div style="margin-top:10px;max-width:460px">
           <label class="field-label" for="householdNameInput">Household Name</label>
-          <input id="householdNameInput" type="text" maxlength="60" placeholder="Shared Utility Household">
+          <input id="householdNameInput" type="text" maxlength="60" placeholder="e.g. Shared Utility Household">
         </div>
         <div id="fields" class="settings-grid"></div>
-        <p id="settingsError" class="status-text" style="color:var(--danger)"></p>
-        <button id="save" type="button">Save household settings</button>
+        <p id="settingsError" class="status-text" role="status"></p>
+        <div class="settings-actions">
+          <button id="save" type="button">Save Changes</button>
+          <button id="resetSettingsBtn" type="button" class="secondary">Reset Unsaved</button>
+        </div>
       </section>
 
       <footer>

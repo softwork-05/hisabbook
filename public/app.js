@@ -105,6 +105,8 @@ const state = {
   history: [],
   personalExpenses: [],
   showUnmaskedAccounts: false,
+  settingsDirty: false,
+  settingsRenderedRole: null,
   householdUnsubs: [],
   personalUnsubs: []
 };
@@ -160,7 +162,7 @@ function switchTab(name) {
     $(panelMap[t]).hidden = !active;
     $(btnMap[t]).setAttribute('aria-selected', String(active));
   }
-  if (name === 'settings') renderSettingsForm();
+  if (name === 'settings') renderSettingsForm({ force: !state.settingsDirty });
 }
 
 $('tabDashboard').onclick = () => switchTab('dashboard');
@@ -593,21 +595,92 @@ function renderMembers() {
   }
 }
 
-function renderSettingsForm() {
-  const isOwner = state.role === 'owner';
-  $('householdNameInput').value = state.household?.name || 'Shared Household';
-  $('householdNameInput').disabled = !isOwner;
+const PROVIDER_PLACEHOLDERS = {
+  iesco: '14-digit reference no. (e.g. 12345678901234)',
+  sngpl: '11-digit consumer no. (e.g. 10000000001)',
+  nayatel: 'Nayatel User ID or Email',
+  rwasa: 'Consumer no. (e.g. A123456789)'
+};
+
+function markSettingsDirty() {
+  if (state.role !== 'owner') return;
+  state.settingsDirty = true;
+  const msgEl = $('settingsError');
+  msgEl.style.color = 'var(--warn)';
+  msgEl.textContent = 'Unsaved changes — click Save Changes to sync to Firebase.';
+}
+
+function attachToggleField(parent, inputEl, initialHidden = false) {
+  const wrap = el('div', '', parent, 'input-with-toggle');
+  wrap.append(inputEl);
+  const toggleBtn = el('button', initialHidden ? 'Show' : 'Hide', wrap, 'secondary sm');
+  toggleBtn.type = 'button';
+  toggleBtn.setAttribute('aria-label', 'Toggle visibility');
+  toggleBtn.onclick = () => {
+    const isHidden = inputEl.type === 'password';
+    inputEl.type = isHidden ? 'text' : 'password';
+    toggleBtn.textContent = isHidden ? 'Hide' : 'Show';
+  };
+  return wrap;
+}
+
+function renderSettingsForm({ force = false } = {}) {
+  const isOwner = Boolean(state.householdId) && state.role === 'owner';
+  const rolePill = $('settingsRolePill');
+  rolePill.textContent = !state.householdId
+    ? 'Waiting for household'
+    : isOwner
+      ? 'Owner · Editable'
+      : 'Cousin · Read-only';
+  rolePill.className = isOwner ? 'badge ok' : 'badge info';
+
+  const hhNameEl = $('householdNameInput');
+  if (document.activeElement !== hhNameEl && !state.settingsDirty) {
+    hhNameEl.value = state.household?.name || 'Shared Household';
+  }
+  hhNameEl.disabled = !isOwner;
+  hhNameEl.oninput = markSettingsDirty;
+
   $('save').disabled = !isOwner;
-  $('settingsError').textContent = isOwner
-    ? ''
-    : 'Read-only view: only the Household Owner can modify utility accounts and share percentages.';
+  $('resetSettingsBtn').disabled = !isOwner;
+
+  if (!isOwner) {
+    $('settingsError').style.color = 'var(--ink-muted)';
+    $('settingsError').textContent = !state.householdId
+      ? 'Accept or decline your pending invitation first before editing settings.'
+      : 'Read-only view: only the Household Owner can edit utility accounts and share percentages.';
+  } else if (!state.settingsDirty) {
+    $('settingsError').textContent = '';
+  }
 
   const container = $('fields');
+  const ordered = getOrderedProviders(state.providers);
+
+  // Preserve live DOM & focus if structure for current role is already built
+  if (!force && container.children.length > 0 && state.settingsRenderedRole === state.role) {
+    if (state.settingsDirty) return;
+    for (const p of ordered) {
+      for (const inp of container.querySelectorAll(`input[data-id="${p.id}"]`)) {
+        if (document.activeElement === inp) continue;
+        const prop = inp.dataset.prop;
+        if (prop === 'password') continue;
+        inp.value = p[prop] ?? '';
+      }
+      const badge = container.querySelector(`[data-split-badge="${p.id}"]`);
+      if (badge) badge.textContent = `${p.ownerShare}% / ${p.cousinShare}%`;
+    }
+    return;
+  }
+
+  state.settingsRenderedRole = state.role;
   container.replaceChildren();
 
-  for (const p of getOrderedProviders(state.providers)) {
+  for (const p of ordered) {
     const group = el('div', '', container, 'settings-group');
-    el('h4', `${PROVIDER_ICONS[p.id] || ''} ${p.name}`, group);
+    const cardHead = el('div', '', group, 'settings-card-head');
+    el('h4', `${PROVIDER_ICONS[p.id] || ''} ${p.name}`, cardHead);
+    const splitBadge = el('span', `${p.ownerShare}% / ${p.cousinShare}%`, cardHead, 'badge');
+    splitBadge.dataset.splitBadge = p.id;
 
     if (p.id === 'security') {
       el('label', 'Monthly fixed amount (PKR)', group, 'field-label');
@@ -615,35 +688,49 @@ function renderSettingsForm() {
       fixedInp.type = 'number';
       fixedInp.min = 0;
       fixedInp.step = 'any';
+      fixedInp.placeholder = '500';
       fixedInp.value = p.fixed ?? 500;
       fixedInp.dataset.id = p.id;
       fixedInp.dataset.prop = 'fixed';
       fixedInp.disabled = !isOwner;
+      fixedInp.oninput = markSettingsDirty;
     } else {
-      el('label', p.id === 'nayatel' ? 'Nayatel User ID' : 'Account / Consumer / Reference No', group, 'field-label');
+      el('label', p.id === 'nayatel' ? 'Nayatel User ID / Email' : 'Account / Consumer / Reference No', group, 'field-label');
       const accInp = el('input', '', group);
       accInp.type = 'text';
+      accInp.autocomplete = 'off';
+      accInp.placeholder = PROVIDER_PLACEHOLDERS[p.id] || 'Enter account number';
       accInp.value = p.account ?? '';
       accInp.dataset.id = p.id;
       accInp.dataset.prop = 'account';
       accInp.disabled = !isOwner;
+      accInp.oninput = markSettingsDirty;
 
       if (p.id === 'nayatel') {
-        el('label', 'NTL Number', group, 'field-label');
+        el('label', 'NTL Number (optional)', group, 'field-label');
         const ntlInp = el('input', '', group);
         ntlInp.type = 'text';
+        ntlInp.autocomplete = 'off';
+        ntlInp.placeholder = 'Enter NTL number';
         ntlInp.value = p.ntlno ?? '';
         ntlInp.dataset.id = p.id;
         ntlInp.dataset.prop = 'ntlno';
         ntlInp.disabled = !isOwner;
+        ntlInp.oninput = markSettingsDirty;
 
-        el('label', 'Portal Password (in-memory session only, never stored)', group, 'field-label');
-        const passInp = el('input', '', group);
+        el('label', 'Portal Password (session memory only, never saved to cloud)', group, 'field-label');
+        const passInp = el('input', '', null);
         passInp.type = 'password';
-        passInp.autocomplete = 'off';
+        passInp.autocomplete = 'new-password';
+        passInp.placeholder = 'Optional portal password for paid invoices';
         passInp.value = runtimeSecrets.nayatelPassword || '';
         passInp.dataset.id = p.id;
         passInp.dataset.prop = 'password';
+        passInp.oninput = () => {
+          runtimeSecrets.nayatelPassword = passInp.value;
+          markSettingsDirty();
+        };
+        attachToggleField(group, passInp, true);
       }
     }
 
@@ -655,6 +742,7 @@ function renderSettingsForm() {
     oInp.min = 0;
     oInp.max = 100;
     oInp.step = 'any';
+    oInp.placeholder = '0–100';
     oInp.value = p.ownerShare;
     oInp.dataset.id = p.id;
     oInp.dataset.prop = 'ownerShare';
@@ -667,18 +755,29 @@ function renderSettingsForm() {
     cInp.min = 0;
     cInp.max = 100;
     cInp.step = 'any';
+    cInp.placeholder = '0–100';
     cInp.value = p.cousinShare;
     cInp.dataset.id = p.id;
     cInp.dataset.prop = 'cousinShare';
     cInp.disabled = !isOwner;
 
+    const syncSplitBadge = () => {
+      const check = validateSharePair(oInp.value, cInp.value);
+      splitBadge.textContent = check.ok ? `${check.ownerShare}% / ${check.cousinShare}%` : 'Must sum to 100%';
+      splitBadge.className = check.ok ? 'badge' : 'badge danger';
+    };
+
     oInp.oninput = () => {
       const val = Number(oInp.value);
       if (Number.isFinite(val) && val >= 0 && val <= 100) cInp.value = roundPkr(100 - val);
+      syncSplitBadge();
+      markSettingsDirty();
     };
     cInp.oninput = () => {
       const val = Number(cInp.value);
       if (Number.isFinite(val) && val >= 0 && val <= 100) oInp.value = roundPkr(100 - val);
+      syncSplitBadge();
+      markSettingsDirty();
     };
   }
 }
@@ -689,16 +788,35 @@ function renderAll() {
   renderDashboard();
   renderHistory();
   renderMembers();
-  if (!$('settingsPanel').hidden) renderSettingsForm();
+  if (!$('settingsPanel').hidden && !state.settingsDirty && !$('settingsPanel').contains(document.activeElement)) {
+    renderSettingsForm();
+  }
 }
 
-$('save').onclick = async () => {
-  if (state.role !== 'owner' || !state.householdId) return;
+$('resetSettingsBtn').onclick = () => {
+  state.settingsDirty = false;
   $('settingsError').textContent = '';
+  renderSettingsForm({ force: true });
+};
 
+$('save').onclick = async () => {
+  const errEl = $('settingsError');
+  if (!state.householdId) {
+    errEl.style.color = 'var(--danger)';
+    errEl.textContent = 'No active household found yet.';
+    return;
+  }
+  if (state.role !== 'owner') {
+    errEl.style.color = 'var(--danger)';
+    errEl.textContent = 'Only the household owner can save settings.';
+    return;
+  }
+
+  errEl.textContent = '';
   const inputs = [...$('fields').querySelectorAll('input')];
   if (inputs.some((i) => !i.disabled && (!i.checkValidity() || (i.type === 'number' && i.value === '')))) {
-    $('settingsError').textContent = 'Check amounts and percentage inputs.';
+    errEl.style.color = 'var(--danger)';
+    errEl.textContent = 'Please check all highlighted numeric and required fields.';
     return;
   }
 
@@ -716,7 +834,8 @@ $('save').onclick = async () => {
   for (const id of PROVIDER_ORDER) {
     const check = validateSharePair(next[id].ownerShare, next[id].cousinShare);
     if (!check.ok) {
-      $('settingsError').textContent = `${DEFAULT_PROVIDERS[id].name}: ${check.message}`;
+      errEl.style.color = 'var(--danger)';
+      errEl.textContent = `${DEFAULT_PROVIDERS[id].name}: ${check.message}`;
       return;
     }
     next[id] = stripSensitive({
@@ -729,20 +848,35 @@ $('save').onclick = async () => {
   }
 
   const newName = $('householdNameInput').value.trim() || 'Shared Household';
+  const saveBtn = $('save');
+  saveBtn.disabled = true;
+  saveBtn.textContent = 'Saving…';
   setSyncStatus('Saving…');
-  await Promise.all([
-    setDoc(
-      doc(db, 'households', state.householdId, 'settings', 'config'),
-      { providers: next, updatedAt: serverTimestamp() },
-      { merge: true }
-    ),
-    updateDoc(doc(db, 'households', state.householdId), {
-      name: newName,
-      updatedAt: serverTimestamp()
-    })
-  ]);
-  setSyncStatus('Synced live');
-  $('notice').textContent = 'Household settings saved and synced.';
+  try {
+    await Promise.all([
+      setDoc(
+        doc(db, 'households', state.householdId, 'settings', 'config'),
+        { providers: next, updatedAt: serverTimestamp() },
+        { merge: true }
+      ),
+      updateDoc(doc(db, 'households', state.householdId), {
+        name: newName,
+        updatedAt: serverTimestamp()
+      })
+    ]);
+    state.settingsDirty = false;
+    errEl.style.color = 'var(--ok)';
+    errEl.textContent = 'Saved to Firebase ✓';
+    setSyncStatus('Synced live');
+    $('notice').textContent = 'Household settings saved and synced.';
+  } catch (err) {
+    errEl.style.color = 'var(--danger)';
+    errEl.textContent = `Save failed: ${err.message}`;
+    setSyncStatus('Save failed', true);
+  } finally {
+    saveBtn.disabled = false;
+    saveBtn.textContent = 'Save Changes';
+  }
 };
 
 async function persistSharedMonth(month, billsMap) {
