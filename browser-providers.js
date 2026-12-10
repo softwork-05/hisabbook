@@ -450,7 +450,9 @@ export async function verifySngplInBrowser({
   encodeSession,
   parseSngplBillText,
   parseSngplBillHtml,
-  parseSngplBillDetails
+  parseSngplBillDetails,
+  resolveMonthlyAmount,
+  parseBillingMonth
 }) {
   const pup = await resolvePuppeteerClient(client);
   let browser;
@@ -482,10 +484,12 @@ export async function verifySngplInBrowser({
     const viewbillPromise = page
       .waitForResponse((res) => res.url().includes('/viewbill'), { timeout: 20000 })
       .catch(() => null);
+    let popupSettled = null;
     const popupPromise = new Promise((resolve) => {
       const timer = setTimeout(() => resolve(null), 10000);
       page.once('popup', (p) => {
         clearTimeout(timer);
+        popupSettled = p;
         resolve(p);
       });
     });
@@ -506,10 +510,16 @@ export async function verifySngplInBrowser({
     const viewbillRes = await viewbillPromise;
     await delay(600);
     const viewbillText = viewbillRes ? (await viewbillRes.text().catch(() => '')).trim() : '';
-    const popup = await popupPromise;
-    page.off('dialog', onDialog);
-
     const errMsg = dialogMsg || (/invalid\s*captcha|bill is not available|incorrect consumer|login required/i.test(viewbillText) ? viewbillText : '');
+    let popup = popupSettled;
+    if (!popup && !errMsg) {
+      popup = await Promise.race([popupPromise, delay(4000).then(() => null)]);
+    }
+    if (!popup && !errMsg && typeof browser.pages === 'function') {
+      const allPages = await browser.pages().catch(() => []);
+      popup = allPages.find((p) => p !== page) || null;
+    }
+    page.off('dialog', onDialog);
 
     if (/invalid\s*captcha/i.test(errMsg)) {
       const prevSrc = await page.$eval('#captchaimg', (img) => img.src).catch(() => '');
@@ -559,10 +569,15 @@ export async function verifySngplInBrowser({
     }
 
     let renderedText = '';
-    let renderedHtml = viewbillText;
+    let renderedHtml = '';
     if (popup) {
-      await popup.waitForLoadState?.('domcontentloaded').catch(() => {});
-      await delay(500);
+      if (typeof popup.waitForFunction === 'function') {
+        await popup
+          .waitForFunction(() => (document.body?.innerText || '').trim().length > 20, { timeout: 5000 })
+          .catch(() => delay(500));
+      } else {
+        await delay(500);
+      }
       const popData = await popup
         .evaluate(() => ({
           text: document.body?.innerText || '',
@@ -571,7 +586,9 @@ export async function verifySngplInBrowser({
         .catch(() => ({ text: '', html: '' }));
       if (popData.text && popData.text.trim().length > 20) {
         renderedText = popData.text;
-        if (popData.html) renderedHtml = popData.html;
+      }
+      if (popData.html && popData.html.trim().length > 20) {
+        renderedHtml = popData.html;
       }
     }
 
@@ -582,14 +599,62 @@ export async function verifySngplInBrowser({
             /<[a-z][\s\S]*>/i.test(String(src || ''))
               ? parseSngplBillHtml(src)
               : parseSngplBillText(src);
-    const parsedText = renderedText ? parseDetails(renderedText) : { amount: null, due: '', billMonth: '' };
-    const parsedHtml = renderedHtml ? parseDetails(renderedHtml) : { amount: null, due: '', billMonth: '' };
-    const amount = parsedText.amount ?? parsedHtml.amount;
-    const billMonth = parsedText.billMonth || parsedHtml.billMonth;
-    const due = parsedText.due || parsedHtml.due;
+
+    // Prefer structured HTML sources first so partial innerText fallback (e.g. currentBill only)
+    // never overrides Payable Within Due Date or Due Date extracted from HTML tables.
+    const candidates = [
+      renderedHtml ? parseDetails(renderedHtml) : null,
+      viewbillText && viewbillText !== renderedHtml ? parseDetails(viewbillText) : null,
+      renderedText ? parseDetails(renderedText) : null
+    ].filter(Boolean);
+
+    const primaryPayable = candidates.find(
+      (c) => c.payableWithinDueDate !== null && c.payableWithinDueDate !== undefined
+    );
+    const payableWithinDueDate = primaryPayable?.payableWithinDueDate ?? null;
+    const arrears = primaryPayable
+      ? (primaryPayable.arrears ?? 0)
+      : (candidates.find((c) => typeof c.arrears === 'number' && c.arrears > 0)?.arrears ?? 0);
+    const currentBill =
+      candidates.find((c) => c.currentBill !== null && c.currentBill !== undefined)?.currentBill ?? null;
+    const payableAfterDueDate =
+      candidates.find((c) => c.payableAfterDueDate !== null && c.payableAfterDueDate !== undefined)
+        ?.payableAfterDueDate ?? null;
+    const explicitLps =
+      candidates.find((c) => c.latePaymentSurcharge !== null && c.latePaymentSurcharge !== undefined)
+        ?.latePaymentSurcharge ?? null;
+    const latePaymentSurcharge =
+      explicitLps !== null
+        ? explicitLps
+        : payableWithinDueDate !== null && payableAfterDueDate !== null && payableAfterDueDate >= payableWithinDueDate
+          ? Math.round((payableAfterDueDate - payableWithinDueDate + Number.EPSILON) * 100) / 100
+          : null;
+
+    const computeMonthly =
+      typeof resolveMonthlyAmount === 'function'
+        ? resolveMonthlyAmount
+        : ({ payableAmt, currentAmt, arrearsAmt }) => {
+            const arr = arrearsAmt ?? 0;
+            if (payableAmt !== null && payableAmt > arr) return Math.round((payableAmt - arr + Number.EPSILON) * 100) / 100;
+            if (payableAmt !== null && payableAmt > 0 && arr === 0) return payableAmt;
+            if (currentAmt !== null && currentAmt > 0) return currentAmt;
+            return null;
+          };
+
+    const resolvedAmount = computeMonthly({
+      payableAmt: payableWithinDueDate,
+      grandAmt: null,
+      currentAmt: currentBill,
+      arrearsAmt: arrears
+    });
+    const amount = resolvedAmount ?? candidates.find((c) => c.amount !== null && c.amount !== undefined)?.amount ?? null;
+    const due = candidates.map((c) => c.due).find(Boolean) || '';
+    const billMonth =
+      candidates.map((c) => c.billMonth).find(Boolean) ||
+      (typeof parseBillingMonth === 'function' && due ? parseBillingMonth(due) : '');
 
     if (amount === null || amount <= 0 || !billMonth) {
-      const redactedLines = (renderedText || renderedHtml.replace(/<[^>]+>/g, ' '))
+      const redactedLines = (renderedText || (renderedHtml || viewbillText).replace(/<[^>]+>/g, ' '))
         .split(/\n+/)
         .map((l) => l.replace(/\b\d{10,14}\b/g, '<REF>').replace(/\s+/g, ' ').trim())
         .filter((l) => l && /month|due|payable|current|arrear|gas|bill/i.test(l))
@@ -620,7 +685,6 @@ export async function verifySngplInBrowser({
       };
     }
 
-    const breakdownSource = parsedText.amount !== null ? parsedText : parsedHtml;
     return {
       status: 200,
       body: {
@@ -632,11 +696,11 @@ export async function verifySngplInBrowser({
         due,
         paymentStatus: '',
         breakdown: {
-          currentBill: breakdownSource.currentBill ?? parsedHtml.currentBill ?? null,
-          arrears: breakdownSource.arrears ?? parsedHtml.arrears ?? 0,
-          payableWithinDueDate: breakdownSource.payableWithinDueDate ?? parsedHtml.payableWithinDueDate ?? null,
-          payableAfterDueDate: breakdownSource.payableAfterDueDate ?? parsedHtml.payableAfterDueDate ?? null,
-          latePaymentSurcharge: breakdownSource.latePaymentSurcharge ?? parsedHtml.latePaymentSurcharge ?? null
+          currentBill,
+          arrears,
+          payableWithinDueDate,
+          payableAfterDueDate,
+          latePaymentSurcharge
         },
         source: 'SNGPL Official Bill (Browser Rendered)'
       }

@@ -956,15 +956,16 @@ test('Cloudflare Worker enforces server-side Owner/Cousin household authorizatio
 
 test('firestore.rules enforces household membership, Father viewerAccess isolation, strict hasOnly allowlists, non-escalation, and 100% splits', () => {
   const rules = fs.readFileSync(new URL('./firestore.rules', import.meta.url), 'utf8');
-  assert.ok(rules.includes('request.auth.uid in householdDoc(householdId).data.memberIds'));
+  assert.ok(rules.includes('isHouseholdMemberData(householdDoc(householdId).data)'));
+  assert.ok(rules.includes('uid in data.memberIds'));
   assert.ok(rules.includes('function isHouseholdViewer(householdId)'));
   assert.ok(rules.includes('function isValidFatherJoin(householdId, viewerUid)'));
   assert.ok(rules.includes('function onlySelfMemberMapChanged(expectedRole)'));
   assert.ok(rules.includes('match /viewerAccess/{viewerUid}'));
   assert.ok(rules.includes('match /viewerSummaries/{monthId}'));
   assert.ok(rules.includes('validViewerSummary(request.resource.data, monthId)'));
-  assert.ok(rules.includes('data.keys().hasOnly(['));
-  assert.ok(rules.includes('item.keys().hasOnly(['));
+  assert.ok(rules.includes("keys.hasOnly(['month', 'ownerShareTotal'"));
+  assert.ok(rules.includes("keys.hasOnly(['id', 'name', 'available'"));
   assert.ok(rules.includes('entry.ownerShare + entry.cousinShare == 100'));
   assert.ok(rules.includes('resource.data.paidByUid != request.auth.uid'));
   assert.ok(rules.includes("match /personalExpenses/{expenseId}"));
@@ -1289,4 +1290,287 @@ test('SNGPL Nov 2026 parser extracts Rs. 6,000 payable within due date, Rs. 2,40
   assert.equal(correctedViewerSummary.ownerShareTotal, 2650);
   assert.equal(JSON.stringify(correctedViewerSummary).includes('2397.76'), false);
 });
+
+test('SNGPL browser-rendered path parses nested bank-stub HTML with <br>, (Rs.) headers, Urdu noise, and prevents scrambled innerText 5,994.40 fallback from overriding Rs. 6,000', async () => {
+  const realWorldBrowserSngplHtml = `
+    <html>
+      <body>
+        <table class="outer-bill">
+          <tr>
+            <td colspan="2">
+              <table class="header-meta">
+                <tr>
+                  <td><b>CONSUMER NAME</b><br>HOUSEHOLD DEMO</td>
+                  <td><b>BILLING MONTH<br>مہینہ بل</b><br>NOV-2026</td>
+                  <td><b>DUE DATE<br>آخری تاریخ ادائیگی</b><br>(DD-MM-YYYY)<br><b>08-12-2026</b></td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td>
+              <table class="charges-detail">
+                <tr><td>Current Gas Charges</td><td>Rs.</td><td>5,994.40</td></tr>
+                <tr><td>Arrears</td><td>Rs.</td><td>0</td></tr>
+                <tr><td>Payable Within Due Date (Rs.)</td><td>6,000 *</td></tr>
+                <tr><td>Late Payment Surcharge</td><td>600</td></tr>
+                <tr><td>Amount After Due Date</td><td>6,600</td></tr>
+              </table>
+            </td>
+            <td>
+              <table class="bank-stub">
+                <tr>
+                  <th>DUE DATE</th>
+                  <th>PAYABLE WITHIN DUE DATE</th>
+                  <th>PAYABLE AFTER DUE DATE</th>
+                </tr>
+                <tr>
+                  <td>(DD-MM-YYYY)</td>
+                  <td>(Rs.)</td>
+                  <td>(Rs.)</td>
+                </tr>
+                <tr>
+                  <td>08-12-2026</td>
+                  <td>6,000 *</td>
+                  <td>6,600 *</td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+        </table>
+      </body>
+    </html>
+  `;
+
+  // Verify direct HTML parser handles <br>, Urdu text, (Rs.) rows, and asterisks
+  const directDetails = parseSngplBillDetails(realWorldBrowserSngplHtml);
+  assert.equal(directDetails.amount, 6000);
+  assert.equal(directDetails.due, '2026-12-08');
+  assert.equal(directDetails.billMonth, '2026-11');
+  assert.equal(directDetails.currentBill, 5994.4);
+  assert.equal(directDetails.arrears, 0);
+  assert.equal(directDetails.payableWithinDueDate, 6000);
+  assert.equal(directDetails.payableAfterDueDate, 6600);
+  assert.equal(directDetails.latePaymentSurcharge, 600);
+
+  // Deliberately scrambled innerText where Payable Within Due Date & Due Date cannot be paired in plain text,
+  // causing text-only parsing to fall back to Current Gas Charges (5,994.40) and miss Due Date.
+  const scrambledPopupText = `
+    SUI NORTHERN GAS PIPELINES LIMITED
+    Billing Month
+    NOV-2026
+    Current Gas Charges: 5,994.40
+    Arrears: 0
+    BANK STUB
+    DUE DATE
+    08-12-2026 (footer copy without label proximity)
+    PAYABLE WITHIN DUE DATE
+    Late Payment Surcharge
+    Amount After Due Date
+  `;
+
+  let captchaAttempt = 0;
+  let refreshCount = 0;
+  let browserClosed = 0;
+
+  const makeMockPopup = () => ({
+    waitForFunction: async () => true,
+    evaluate: async () => ({
+      text: scrambledPopupText,
+      html: realWorldBrowserSngplHtml
+    })
+  });
+
+  const createMockPage = () => {
+    const listeners = new Map();
+    let typedCaptcha = '';
+    let lastBad = false;
+    return {
+      on(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      off(ev, fn) {
+        if (!listeners.has(ev)) return;
+        listeners.set(ev, listeners.get(ev).filter((f) => f !== fn));
+      },
+      once(ev, fn) {
+        const wrapper = (...args) => {
+          this.off(ev, wrapper);
+          fn(...args);
+        };
+        this.on(ev, wrapper);
+      },
+      setCacheEnabled: async () => {},
+      setUserAgent: async () => {},
+      setViewport: async () => {},
+      goto: async () => {},
+      waitForSelector: async () => {},
+      waitForFunction: async () => true,
+      $eval: async (sel, fn) => {
+        if (sel === '#captchaimg') return `https://www.sngpl.com.pk/captcha-image.jpg?rand=${refreshCount}`;
+        return fn({ value: '' });
+      },
+      $: async (sel) => ({
+        screenshot: async () => `mock-${sel}-${refreshCount}`
+      }),
+      type: async (sel, val) => {
+        if (sel === '#txtCaptcha') {
+          typedCaptcha = val;
+        }
+      },
+      waitForResponse: async () => ({
+        text: async () => (lastBad ? 'Invalid Captcha' : realWorldBrowserSngplHtml)
+      }),
+      click: async () => {
+        captchaAttempt++;
+        if (typedCaptcha !== 'RIGHT_CAP') {
+          lastBad = true;
+          for (const fn of listeners.get('dialog') || []) {
+            await fn({ message: () => 'Invalid Captcha', dismiss: async () => {} });
+          }
+          return;
+        }
+        lastBad = false;
+        const pop = makeMockPopup();
+        for (const fn of listeners.get('popup') || []) {
+          fn(pop);
+        }
+      }
+    };
+  };
+
+  let activeMockPage = null;
+  const mockBrowser = {
+    sessionId: () => 'browser-sess-1',
+    pages: async () => [activeMockPage || (activeMockPage = createMockPage())],
+    newPage: async () => (activeMockPage = createMockPage()),
+    disconnect: async () => {},
+    close: async () => {
+      browserClosed++;
+    }
+  };
+  const mockPuppeteerClient = {
+    launch: async () => mockBrowser,
+    connect: async (_binding, sid) => {
+      assert.equal(sid, 'browser-sess-1');
+      refreshCount++;
+      return mockBrowser;
+    }
+  };
+
+  const tokenPastDue = await signTestJwt({ nowMs: Date.parse('2026-12-09T12:00:00Z') });
+  const wBrowser = createWorker({
+    now: () => new Date('2026-12-09T12:00:00Z'),
+    browserClient: mockPuppeteerClient,
+    fetch: withJwkMock(async () => {
+      throw new Error('Unexpected direct upstream fetch');
+    })
+  });
+  const envWithBrowser = { MYBROWSER: {} };
+
+  // 1. Challenge initiation returns manual CAPTCHA
+  const challengeRes = await wBrowser.fetch(
+    authedPost({ provider: 'sngpl', account: '10000000001', month: '2026-12', allowLatest: true }, tokenPastDue),
+    envWithBrowser
+  );
+  assert.equal(challengeRes.status, 200);
+  const challenge = await challengeRes.json();
+  assert.equal(challenge.needsCaptcha, true);
+  assert.ok(challenge.sessionToken);
+  assert.ok(challenge.captchaDataUrl.startsWith('data:image/png;base64,'));
+
+  // 2. Manual CAPTCHA refresh works
+  const refreshRes = await wBrowser.fetch(
+    authedPost(
+      {
+        provider: 'sngpl',
+        account: '10000000001',
+        month: '2026-12',
+        allowLatest: true,
+        action: 'refreshCaptcha',
+        sessionToken: challenge.sessionToken
+      },
+      tokenPastDue
+    ),
+    envWithBrowser
+  );
+  const refreshed = await refreshRes.json();
+  assert.equal(refreshed.needsCaptcha, true);
+  assert.ok(refreshed.sessionToken);
+
+  // 3. Wrong CAPTCHA triggers manual retry
+  const wrongRes = await wBrowser.fetch(
+    authedPost(
+      {
+        provider: 'sngpl',
+        account: '10000000001',
+        month: '2026-12',
+        allowLatest: true,
+        sessionToken: refreshed.sessionToken,
+        captcha: 'WRONG'
+      },
+      tokenPastDue
+    ),
+    envWithBrowser
+  );
+  const wrongBody = await wrongRes.json();
+  assert.equal(wrongBody.needsCaptcha, true);
+  assert.equal(wrongBody.retry, true);
+
+  // 4. Correct CAPTCHA returns Rs. 6,000, due 2026-12-08, invoiceMonth 2026-11 despite scrambled innerText!
+  const okRes = await wBrowser.fetch(
+    authedPost(
+      {
+        provider: 'sngpl',
+        account: '10000000001',
+        month: '2026-12',
+        allowLatest: true,
+        sessionToken: wrongBody.sessionToken,
+        captcha: 'RIGHT_CAP'
+      },
+      tokenPastDue
+    ),
+    envWithBrowser
+  );
+  assert.equal(okRes.status, 200);
+  const okBody = await okRes.json();
+  assert.equal(okBody.ok, true);
+  assert.equal(okBody.amount, 6000);
+  assert.equal(okBody.due, '2026-12-08');
+  assert.equal(okBody.invoiceMonth, '2026-11');
+  assert.equal(okBody.month, '2026-12');
+  assert.equal(okBody.source, 'SNGPL Official Bill (Browser Rendered)');
+  assert.deepEqual(okBody.breakdown, {
+    currentBill: 5994.4,
+    arrears: 0,
+    payableWithinDueDate: 6000,
+    payableAfterDueDate: 6600,
+    latePaymentSurcharge: 600
+  });
+  assert.equal(captchaAttempt, 2);
+  assert.ok(browserClosed >= 1);
+
+  // 5. Verify 40% Owner Share = Rs. 2,400 and Father summary receives corrected amount & due date
+  const bills = normalizeMonthBills(
+    '2026-12',
+    {
+      sngpl: {
+        account: '10000000001',
+        amount: okBody.amount,
+        invoiceMonth: okBody.invoiceMonth,
+        due: okBody.due
+      }
+    },
+    DEFAULT_PROVIDERS,
+    {}
+  );
+  assert.equal(bills.sngpl.ownerShareAmount, 2400);
+  assert.equal(bills.sngpl.due, '2026-12-08');
+  const vs = buildOwnerViewerSummary('2026-12', bills, DEFAULT_PROVIDERS, {});
+  assert.equal(vs.items.sngpl.ownerShareAmount, 2400);
+  assert.equal(vs.items.sngpl.due, '2026-12-08');
+  assert.equal(vs.items.sngpl.invoiceMonth, '2026-11');
+});
+
 
