@@ -44,3 +44,4 @@ Deploy Cloudflare Worker (after `npx wrangler login` and `workers.dev` subdomain
 ```bash
 npm run deploy
 ```
+Cloudflare automatic deployment enabled.
