@@ -377,7 +377,8 @@ function stripHtmlToText(html) {
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(tr|p|div|li|td|th|dt|dd|h[1-6]|section|article|br)>/gi, '\n')
     .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
+    .replace(/&nbsp;|&#160;/gi, ' ')
+    .replace(/&ndash;|&mdash;/gi, '-')
     .replace(/&amp;/gi, '&')
     .replace(/[ \t]+/g, ' ')
     .replace(/\n+/g, '\n');
@@ -395,7 +396,8 @@ function cleanCellText(cellHtml) {
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
     .replace(/<br\s*\/?>/gi, ' ')
     .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
+    .replace(/&nbsp;|&#160;/gi, ' ')
+    .replace(/&ndash;|&mdash;/gi, '-')
     .replace(/&amp;/gi, '&')
     .replace(/\s+/g, ' ')
     .trim();
@@ -405,23 +407,28 @@ function isTaxCertificateBlock(text) {
   return /CERTIFICATE\s+OF\s+COLLECTION\s+OF\s+TAX|Income\s+Tax\s+Rs\.|Gross\s+Bill\s+Rs\./i.test(text);
 }
 
-function extractTables(html) {
+function isExplicitTaxCertificateBlock(text) {
+  return /CERTIFICATE\s+OF\s+COLLECTION\s+OF\s+TAX/i.test(text);
+}
+
+function extractTables(html, { skipTaxCertificate = true } = {}) {
   // Peel tables from innermost outward so outer tables retain their own rows without losing nested tables
   const tables = [];
   let working = html;
   const innerRe = /<table\b[^>]*>((?:(?!<table\b)[\s\S])*?)<\/table>/gi;
   let guard = 0;
+  const shouldSkip = skipTaxCertificate ? isTaxCertificateBlock : isExplicitTaxCertificateBlock;
   while (guard++ < 60) {
     let found = false;
     working = working.replace(innerRe, (_full, inner) => {
       found = true;
-      if (!isTaxCertificateBlock(inner)) tables.push(inner);
+      if (!shouldSkip(inner)) tables.push(inner);
       return ' ';
     });
     if (!found) break;
   }
   if (tables.length) return tables;
-  return isTaxCertificateBlock(html) ? [] : [html];
+  return shouldSkip(html) ? [] : [html];
 }
 
 function isUnitOrNoiseCell(s) {
@@ -439,17 +446,19 @@ function cleanCellLines(cellHtml) {
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(p|div|li|h[1-6])>/gi, '\n')
     .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
+    .replace(/&nbsp;|&#160;/gi, ' ')
+    .replace(/&ndash;|&mdash;/gi, '-')
     .replace(/&amp;/gi, '&')
     .split('\n')
     .map((line) => stripNonAsciiLabelNoise(line).replace(/\s+/g, ' ').trim())
     .filter(Boolean);
 }
 
-function extractTableCellTexts(html) {
-  const blocks = extractTables(html);
+function extractTableCellTexts(html, options = {}) {
+  const blocks = extractTables(html, options);
   const cells = [];
   const pairs = [];
+  const prefixLabelFragRe = /^(?:payable\s+within|payable\s+after|amount\s+payable|current\s+gas|billing|due|late\s+payment)$/i;
   for (const block of blocks) {
     const cellMatches = [...block.matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi)];
     for (const cm of cellMatches) {
@@ -459,7 +468,16 @@ function extractTableCellTexts(html) {
       if (!lines.length) continue;
       const joined = lines.join(' ');
       cells.push(joined);
-      const meaningful = lines.filter((l) => !isUnitOrNoiseCell(l));
+      const rawMeaningful = lines.filter((l) => !isUnitOrNoiseCell(l));
+      const meaningful = [];
+      for (let i = 0; i < rawMeaningful.length; i++) {
+        if (prefixLabelFragRe.test(rawMeaningful[i]) && i + 1 < rawMeaningful.length) {
+          meaningful.push(`${rawMeaningful[i]} ${rawMeaningful[i + 1]}`);
+          i++;
+        } else {
+          meaningful.push(rawMeaningful[i]);
+        }
+      }
       for (let i = 0; i < meaningful.length; i++) {
         if (i + 1 < meaningful.length) {
           pairs.push([meaningful[i], meaningful[i + 1]]);
@@ -474,9 +492,9 @@ function extractTableCellTexts(html) {
   return { cells, pairs };
 }
 
-export function extractTablePairs(html) {
+export function extractTablePairs(html, options = {}) {
   const pairs = [];
-  const blocks = extractTables(html);
+  const blocks = extractTables(html, options);
 
   for (const block of blocks) {
     const grid = [];
@@ -700,6 +718,11 @@ export function parseBillingMonth(value) {
   m = raw.match(/^(\d{1,2})[-/](\d{4})$/);
   if (m && +m[1] >= 1 && +m[1] <= 12) {
     return `${m[2]}-${m[1].padStart(2, '0')}`;
+  }
+
+  m = raw.match(/^(\d{1,2})[-/](\d{2})$/);
+  if (m && +m[1] >= 1 && +m[1] <= 12) {
+    return `20${m[2]}-${m[1].padStart(2, '0')}`;
   }
 
   m = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
@@ -1294,7 +1317,8 @@ export function parseIescoBillHtml(html) {
 
 function extractSngplStackedDatesAndAmounts(lines) {
   // Handle vertical/columnar blocks where labels ("Due Date", "Payable Within Due Date", "Payable After Due Date", etc.)
-  // appear consecutively and their values appear immediately below in order, even with unit subheaders like "(Rs.)".
+  // appear consecutively and their values appear immediately below in order, even with unit subheaders like "(Rs.)"
+  // or preceding sibling column headers like "Consumer No." / "Issue Date".
   const out = { monthRaw: '', dueRaw: '', payableWithinRaw: '', payableAfterRaw: '', lpsRaw: '' };
   const cleanLines = lines.filter((l) => !isUnitOrNoiseCell(l));
   const isMonthLabel = (s) => /^bill(?:ing)?\s*month\b/i.test(s);
@@ -1310,19 +1334,24 @@ function extractSngplStackedDatesAndAmounts(lines) {
     /(?:(?:amount|total|gross)\s+)?(?:payable\s+)?after\s*due\s*date\b/i.test(s) && !/within\s*due/i.test(s);
   const isHeaderLine = (s) =>
     isMonthLabel(s) || isDueLabel(s) || isWithinLabel(s) || isLpsLabel(s) || isAfterLabel(s);
+  const isValueLine = (s) =>
+    Boolean(parsePitcOrSngplDate(s) || parseBillingMonth(s) || parseAmount(s) !== null || /^\d{6,16}$/.test(s));
+  const isGenericHeaderLine = (s) =>
+    isHeaderLine(s) || (s.length <= 45 && !isValueLine(s) && !/:/.test(s) && /[A-Za-z]/.test(s));
 
   for (let i = 0; i < cleanLines.length; i++) {
-    const windowLabels = cleanLines.slice(i, i + 5);
+    const windowLabels = cleanLines.slice(i, i + 8);
     const hasDue = windowLabels.some(isDueLabel);
     const hasWithin = windowLabels.some(isWithinLabel);
     if (hasDue || hasWithin) {
       const headers = [];
       let j = i;
-      while (j < cleanLines.length && headers.length < 5 && isHeaderLine(cleanLines[j])) {
+      while (j < cleanLines.length && headers.length < 8 && isGenericHeaderLine(cleanLines[j])) {
         headers.push(cleanLines[j]);
         j++;
       }
-      if (headers.length >= 2) {
+      const matchedCount = headers.filter(isHeaderLine).length;
+      if (headers.length >= 2 && matchedCount >= 1 && j < cleanLines.length && isValueLine(cleanLines[j])) {
         const vals = cleanLines.slice(j, j + headers.length);
         for (let k = 0; k < headers.length && k < vals.length; k++) {
           if (isMonthLabel(headers[k]) && !out.monthRaw && parseBillingMonth(vals[k])) {
@@ -1346,9 +1375,9 @@ function extractSngplStackedDatesAndAmounts(lines) {
 export function parseSngplBillDetails(input) {
   const rawStr = String(input || '');
   const looksLikeHtml = /<[a-z][\s\S]*>/i.test(rawStr);
-  const gridPairs = looksLikeHtml ? extractTablePairs(rawStr) : [];
+  const gridPairs = looksLikeHtml ? extractTablePairs(rawStr, { skipTaxCertificate: false }) : [];
   const { cells: tableCells, pairs: cellLinePairs } = looksLikeHtml
-    ? extractTableCellTexts(rawStr)
+    ? extractTableCellTexts(rawStr, { skipTaxCertificate: false })
     : { cells: [], pairs: [] };
   const tablePairs = [...gridPairs, ...cellLinePairs];
 
@@ -1468,25 +1497,25 @@ export function parseSngplBillDetails(input) {
 
   const withinExcludeRe = /after\s*due\s*date|late\s*payment|surcharge|\blps\b/i;
   const withinPairPatterns = [
-    /^(?:amount\s+|total\s+|net\s+)?payable\s*(?:within|by|on\s*or\s*before|before|upto)\s*due\s*date\b/i,
-    /^amount\s*(?:payable\s*)?within\s*due\s*date\b/i,
-    /payable\s*(?:within|before|upto)\s*due\s*date/i,
-    /^(?:net\s+)?amount\s*payable$/i,
-    /within\s*due\s*date/i
+    /^(?:amount\s+|total\s+|net\s+)?payable\s*(?:within|by|on\s*or\s*before|before|upto)\s*due\s*(?:date|dt)\b/i,
+    /^amount\s*(?:payable\s*)?within\s*due\s*(?:date|dt)\b/i,
+    /payable\s*(?:within|before|upto)\s*due\s*(?:date|dt)/i,
+    /^(?:net\s+|total\s+)?(?:amount\s+)?payable(?:\s+amount)?$/i,
+    /within\s*due\s*(?:date|dt)/i
   ];
 
   const payableWithinRaw =
     findPairValueFiltered(tablePairs, withinPairPatterns, withinExcludeRe, isNum) ||
     stacked.payableWithinRaw ||
     matchInlineCell(
-      /(?:(?:amount|total|net)\s+)?(?:payable\s*)?(?:within|by|on\s*or\s*before|before|upto)\s*due\s*date(?:\s*\([^)]*\))?[:\s-]*(?:Rs\.?|PKR)?\s*([\d,]+(?:\.\d+)?)/i,
+      /(?:(?:amount|total|net)\s+)?(?:payable\s*)?(?:within|by|on\s*or\s*before|before|upto)\s*due\s*(?:date|dt)(?:\s*\([^)]*\))*[:\s*-]*(?:Rs\.?|PKR)?\s*([\d,]+(?:\.\d+)?)(?!\s*[-/]\s*(?:\d{1,2}|[A-Za-z]{3,9})\s*[-/]\s*\d{2,4})/i,
       withinExcludeRe,
       isNum
     ) ||
     findPairValueFiltered(textPairs, withinPairPatterns, withinExcludeRe, isNum) ||
     parseLabeledValue(text, [
-      /(?:AMOUNT\s+|TOTAL\s+|NET\s+)?(?:PAYABLE\s+)?(?:WITHIN|BY|ON\s*OR\s*BEFORE|BEFORE|UPTO)\s*DUE\s*DATE\s*(?:\([^)]*\))?\s*[:\-]?\s*(?:Rs\.?|PKR)?\s*([\d,]+(?:\.\d+)?)/i,
-      /\bAMOUNT\s*PAYABLE\b(?!\s*AFTER)\s*(?:\([^)]*\))?\s*[:\-]?\s*(?:Rs\.?|PKR)?\s*([\d,]+(?:\.\d+)?)/i
+      /(?:AMOUNT\s+|TOTAL\s+|NET\s+)?(?:PAYABLE\s+)?(?:WITHIN|BY|ON\s*OR\s*BEFORE|BEFORE|UPTO)\s*DUE\s*(?:DATE|DT)\s*(?:\([^)]*\))*\s*[:\-*]?\s*(?:Rs\.?|PKR)?\s*([\d,]+(?:\.\d+)?)(?!\s*[-/]\s*(?:\d{1,2}|[A-Za-z]{3,9})\s*[-/]\s*\d{2,4})/i,
+      /\b(?:TOTAL\s+|NET\s+)?(?:AMOUNT\s+)?PAYABLE\b(?!\s*AFTER)\s*(?:\([^)]*\))*\s*[:\-*]?\s*(?:Rs\.?|PKR)?\s*([\d,]+(?:\.\d+)?)(?!\s*[-/]\s*(?:\d{1,2}|[A-Za-z]{3,9})\s*[-/]\s*\d{2,4})/i
     ]);
 
   const afterPairPatterns = [

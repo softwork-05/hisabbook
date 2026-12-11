@@ -1573,4 +1573,461 @@ test('SNGPL browser-rendered path parses nested bank-stub HTML with <br>, (Rs.) 
   assert.equal(vs.items.sngpl.invoiceMonth, '2026-11');
 });
 
+test('SNGPL regression: preserves existing bills and confirmed lump-sum reimbursements, prevents duplicate SNGPL invoices/payments, and handles Nil/0.00 arrears', () => {
+  // Nil and 0.00 arrears never distort Rs. 6,000 payable within due date or 08-12-2026 due date
+  for (const arrearsLabel of ['0.00', 'Nil', '-']) {
+    const html = `
+      <table>
+        <tr><td>Billing Month</td><td>NOV-2026</td><td>Due Date</td><td>08-12-2026</td></tr>
+        <tr><td>Current Charges</td><td>Rs. 5,994.40</td></tr>
+        <tr><td>Arrears</td><td>${arrearsLabel}</td></tr>
+        <tr><td>Payable Within Due Date</td><td>Rs. 6,000</td></tr>
+        <tr><td>Payable After Due Date</td><td>Rs. 6,600</td></tr>
+      </table>
+    `;
+    const parsed = parseSngplBillDetails(html);
+    assert.equal(parsed.amount, 6000);
+    assert.equal(parsed.currentBill, 5994.4);
+    assert.equal(parsed.arrears, 0);
+    assert.equal(parsed.payableWithinDueDate, 6000);
+    assert.equal(parsed.payableAfterDueDate, 6600);
+    assert.equal(parsed.latePaymentSurcharge, 600);
+    assert.equal(parsed.due, '2026-12-08');
+    assert.equal(parsed.billMonth, '2026-11');
+  }
 
+  // Existing household bills (IESCO, Nayatel, RWASA, Security) & prior confirmed lump-sum reimbursement
+  // (calculated when SNGPL was previously saved as 5,994.40 -> owner share 2,397.76) are preserved
+  const existingOtherBills = {
+    iesco: { account: '14141414141414', amount: 3621, invoiceMonth: '2026-11', due: '2026-12-04', paymentStatus: 'Paid' },
+    nayatel: { account: 'cust1', amount: 5450, invoiceMonth: '2026-12', due: '2026-12-15', paymentStatus: 'Paid' },
+    rwasa: { account: 'A123456', amount: 1686, invoiceMonth: '2026-12', due: '2026-12-16', paymentStatus: 'Unpaid' }
+  };
+  // Prior total owner share with 5994.40 SNGPL: 3621 + 2397.76 + 2725 + 843 + 250 = 9836.76
+  const existingPayments = [
+    {
+      id: 'pay-lump-dec',
+      month: '2026-12',
+      billId: 'monthly_all',
+      amount: 9836.76,
+      paidByUid: 'owner-1',
+      status: 'confirmed',
+      clientNonce: 'lump-nonce-1'
+    }
+  ];
+
+  const updatedDecBills = normalizeMonthBills(
+    '2026-12',
+    {
+      ...existingOtherBills,
+      sngpl: {
+        account: '10000000001',
+        amount: 6000,
+        invoiceMonth: '2026-11',
+        due: '2026-12-08'
+      }
+    },
+    DEFAULT_PROVIDERS,
+    {}
+  );
+
+  // All sibling bills remain intact; SNGPL 40% owner share is Rs. 2,400
+  assert.equal(updatedDecBills.iesco.ownerShareAmount, 3621);
+  assert.equal(updatedDecBills.nayatel.ownerShareAmount, 2725);
+  assert.equal(updatedDecBills.rwasa.ownerShareAmount, 843);
+  assert.equal(updatedDecBills.security.ownerShareAmount, 250);
+  assert.equal(updatedDecBills.sngpl.ownerShareAmount, 2400);
+  assert.equal(updatedDecBills.sngpl.due, '2026-12-08');
+
+  // Recalculated summary: new ownerShareTotal = 9839.00; confirmed 9836.76 preserved -> Rs. 2.24 remaining
+  const decSummary = computeHouseholdMonthSummary('2026-12', updatedDecBills, existingPayments, DEFAULT_PROVIDERS);
+  assert.equal(decSummary.ownerShareTotal, 9839);
+  assert.equal(decSummary.confirmedPaidTotal, 9836.76);
+  assert.equal(decSummary.remainingOwedByOwner, 2.24);
+  assert.equal(decSummary.complete, true);
+
+  // Duplicate / over-reimbursement prevention after correction
+  assert.equal(
+    validateNewReimbursement({
+      billId: 'monthly_all',
+      amount: 2.24,
+      month: '2026-12',
+      maxRemaining: decSummary.remainingOwedByOwner,
+      existingPayments,
+      clientNonce: 'lump-nonce-1' // duplicate nonce rejected
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateNewReimbursement({
+      billId: 'sngpl',
+      amount: 2400, // re-paying full Rs. 2,400 when only Rs. 2.24 remains is rejected
+      month: '2026-12',
+      maxRemaining: decSummary.remainingOwedByOwner,
+      existingPayments,
+      clientNonce: 'sngpl-diff-1'
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateNewReimbursement({
+      billId: 'sngpl',
+      amount: 2.24,
+      month: '2026-12',
+      maxRemaining: decSummary.remainingOwedByOwner,
+      existingPayments,
+      clientNonce: 'sngpl-diff-1'
+    }).ok,
+    true
+  );
+
+  // Cross-month duplicate SNGPL invoice guard excludes duplicate from both household & Father Viewer
+  const janBills = normalizeMonthBills(
+    '2027-01',
+    {
+      sngpl: {
+        account: '10000000001',
+        amount: 6000,
+        invoiceMonth: '2026-11',
+        due: '2026-12-08'
+      }
+    },
+    DEFAULT_PROVIDERS,
+    { '2026-12': { bills: updatedDecBills } }
+  );
+  assert.equal(janBills.sngpl.duplicateOf, '2026-12');
+
+  const janSummary = computeHouseholdMonthSummary('2027-01', janBills, [], DEFAULT_PROVIDERS);
+  assert.equal(janSummary.duplicateCount, 1);
+  assert.equal(janSummary.ownerShareTotal, 250);
+
+  const decViewer = buildOwnerViewerSummary('2026-12', updatedDecBills, DEFAULT_PROVIDERS, {});
+  assert.equal(decViewer.items.sngpl.ownerShareAmount, 2400);
+  assert.equal(decViewer.ownerShareTotal, 9839);
+
+  const janViewer = buildOwnerViewerSummary('2027-01', janBills, DEFAULT_PROVIDERS, {
+    '2026-12': { bills: updatedDecBills }
+  });
+  assert.equal(janViewer.duplicateCount, 1);
+  assert.equal(janViewer.items.sngpl.isDuplicate, true);
+  assert.equal(janViewer.items.sngpl.ownerShareAmount, null);
+  assert.equal(janViewer.ownerShareTotal, 250);
+});
+
+test('SNGPL browser navigation handles transient timeout with one controlled retry, asset filtering, DOM-ready shortcut, and clean session cleanup', async () => {
+  const realEntitySngplHtml = `
+    <html>
+      <body>
+        <table>
+          <tr>
+            <td><b>BILLING&#160;MONTH</b><br>11&ndash;26</td>
+            <td><b>DUE&#160;DATE</b><br>08&ndash;12&ndash;2026</td>
+          </tr>
+          <tr><td>Current Gas Charges</td><td>Rs.&#160;5,994.40</td></tr>
+          <tr><td>Arrears</td><td>0.00</td></tr>
+          <tr><td>Payable Within Due Date</td><td>Rs.&#160;6,000 *</td></tr>
+          <tr><td>Payable After Due Date</td><td>Rs.&#160;6,600</td></tr>
+        </table>
+      </body>
+    </html>
+  `;
+  const entityParsed = parseSngplBillDetails(realEntitySngplHtml);
+  assert.equal(entityParsed.amount, 6000);
+  assert.equal(entityParsed.currentBill, 5994.4);
+  assert.equal(entityParsed.arrears, 0);
+  assert.equal(entityParsed.due, '2026-12-08');
+  assert.equal(entityParsed.billMonth, '2026-11');
+
+  const buildNavTestBrowser = ({ failCount, domReadyOnTimeout = false }) => {
+    const navCalls = [];
+    const interceptionHistory = [];
+    const requestDecisions = [];
+    let closedCount = 0;
+    let disconnectedCount = 0;
+    let activePage = null;
+
+    const makePage = (id) => {
+      const listeners = new Map();
+      let interceptionOn = false;
+      let hasDom = false;
+      let typedCaptcha = '';
+      return {
+        id,
+        on(ev, fn) {
+          if (!listeners.has(ev)) listeners.set(ev, []);
+          listeners.get(ev).push(fn);
+        },
+        off(ev, fn) {
+          if (!listeners.has(ev)) return;
+          listeners.set(ev, listeners.get(ev).filter((f) => f !== fn));
+        },
+        once(ev, fn) {
+          const wrapper = (...args) => {
+            this.off(ev, wrapper);
+            fn(...args);
+          };
+          this.on(ev, wrapper);
+        },
+        setRequestInterception: async (enabled) => {
+          interceptionOn = Boolean(enabled);
+          interceptionHistory.push({ pageId: id, enabled: interceptionOn });
+        },
+        setCacheEnabled: async () => {},
+        setUserAgent: async () => {},
+        setViewport: async () => {},
+        close: async () => {},
+        goto: async (url, opts) => {
+          navCalls.push({ pageId: id, url, waitUntil: opts?.waitUntil, timeout: opts?.timeout });
+          // Verify waitUntil is always domcontentloaded (never networkidle) and timeout <= 22000ms
+          assert.equal(opts?.waitUntil, 'domcontentloaded');
+          assert.ok(opts?.timeout <= 22000);
+
+          if (interceptionOn) {
+            const sampleRequests = [
+              { url: () => 'https://www.googletagmanager.com/gtag/js', resourceType: () => 'script' },
+              { url: () => 'https://www.sngpl.com.pk/js_new/mmenu_8.5.24.js', resourceType: () => 'script' },
+              { url: () => 'https://www.sngpl.com.pk/images/banner.jpg', resourceType: () => 'image' },
+              { url: () => 'https://www.sngpl.com.pk/fonts/roboto.woff2', resourceType: () => 'font' },
+              { url: () => 'https://www.sngpl.com.pk/captcha-image.jpg?rand=1', resourceType: () => 'image' },
+              { url: () => 'https://www.sngpl.com.pk/js_new/jquery-3.7.1.js', resourceType: () => 'script' }
+            ];
+            for (const r of sampleRequests) {
+              const record = { url: r.url(), decision: '' };
+              const wrapped = {
+                url: r.url,
+                resourceType: r.resourceType,
+                abort: async () => {
+                  record.decision = 'abort';
+                },
+                continue: async () => {
+                  record.decision = 'continue';
+                }
+              };
+              for (const fn of listeners.get('request') || []) {
+                fn(wrapped);
+              }
+              requestDecisions.push(record);
+            }
+          }
+
+          if (navCalls.length <= failCount) {
+            hasDom = domReadyOnTimeout;
+            throw new Error(`Navigation timeout of ${opts?.timeout || 15000} ms exceeded`);
+          }
+          hasDom = true;
+        },
+        evaluate: async () => hasDom,
+        waitForSelector: async () => {},
+        waitForFunction: async () => true,
+        $: async (sel) => ({ screenshot: async () => `mock-${sel}` }),
+        $eval: async (_sel, fn) => fn({ value: '' }),
+        type: async (sel, val) => {
+          if (sel === '#txtCaptcha') typedCaptcha = val;
+        },
+        waitForResponse: async () => ({
+          text: async () => realEntitySngplHtml
+        }),
+        click: async () => {
+          assert.equal(typedCaptcha, 'MANUAL1');
+          const pop = {
+            waitForFunction: async () => true,
+            evaluate: async () => ({ text: '', html: realEntitySngplHtml })
+          };
+          for (const fn of listeners.get('popup') || []) {
+            fn(pop);
+          }
+        }
+      };
+    };
+
+    const browser = {
+      sessionId: () => 'nav-sess-1',
+      pages: async () => [activePage || (activePage = makePage(1))],
+      newPage: async () => (activePage = makePage(2)),
+      disconnect: async () => {
+        disconnectedCount++;
+      },
+      close: async () => {
+        closedCount++;
+      }
+    };
+
+    return {
+      browser,
+      client: {
+        launch: async () => browser,
+        connect: async () => browser
+      },
+      stats: () => ({
+        navCalls,
+        interceptionHistory,
+        requestDecisions,
+        closedCount,
+        disconnectedCount
+      })
+    };
+  };
+
+  const token = await signTestJwt({ nowMs: Date.parse('2026-12-10T12:00:00Z') });
+
+  // 1. Attempt 1 times out -> single controlled retry succeeds -> interception detached before disconnect -> manual CAPTCHA works
+  const retryEnv = buildNavTestBrowser({ failCount: 1, domReadyOnTimeout: false });
+  const wRetry = createWorker({
+    now: () => new Date('2026-12-10T12:00:00Z'),
+    browserClient: retryEnv.client,
+    fetch: withJwkMock(async () => {
+      throw new Error('Unexpected fetch');
+    })
+  });
+
+  const challengeRes = await wRetry.fetch(
+    authedPost({ provider: 'sngpl', account: '10000000001', month: '2026-12', allowLatest: true }, token),
+    { MYBROWSER: {} }
+  );
+  assert.equal(challengeRes.status, 200);
+  const challenge = await challengeRes.json();
+  assert.equal(challenge.needsCaptcha, true);
+  assert.ok(challenge.sessionToken);
+
+  const retryStats = retryEnv.stats();
+  assert.equal(retryStats.navCalls.length, 2); // 1 initial + 1 controlled retry
+  assert.equal(retryStats.interceptionHistory.at(-1).enabled, false); // interception cleanly disabled before disconnect
+  assert.equal(
+    retryStats.requestDecisions.find((d) => d.url.includes('googletagmanager'))?.decision,
+    'abort'
+  );
+  assert.equal(
+    retryStats.requestDecisions.find((d) => d.url.includes('banner.jpg'))?.decision,
+    'abort'
+  );
+  assert.equal(
+    retryStats.requestDecisions.find((d) => d.url.includes('roboto.woff2'))?.decision,
+    'abort'
+  );
+  assert.equal(
+    retryStats.requestDecisions.find((d) => d.url.includes('mmenu_8.5.24'))?.decision,
+    'abort'
+  );
+  assert.equal(
+    retryStats.requestDecisions.find((d) => d.url.includes('captcha-image.jpg'))?.decision,
+    'continue'
+  );
+  assert.equal(
+    retryStats.requestDecisions.find((d) => d.url.includes('jquery-3.7.1.js'))?.decision,
+    'continue'
+  );
+
+  // Manual CAPTCHA submission still works and parses PKR 6,000 + due 2026-12-08
+  const verifyRes = await wRetry.fetch(
+    authedPost(
+      {
+        provider: 'sngpl',
+        account: '10000000001',
+        month: '2026-12',
+        allowLatest: true,
+        sessionToken: challenge.sessionToken,
+        captcha: 'MANUAL1'
+      },
+      token
+    ),
+    { MYBROWSER: {} }
+  );
+  assert.equal(verifyRes.status, 200);
+  const verifyBody = await verifyRes.json();
+  assert.equal(verifyBody.ok, true);
+  assert.equal(verifyBody.amount, 6000);
+  assert.equal(verifyBody.due, '2026-12-08');
+  assert.equal(verifyBody.invoiceMonth, '2026-11');
+  assert.equal(verifyBody.breakdown.currentBill, 5994.4);
+  assert.equal(normalizeMonthBills('2026-12', { sngpl: { account: '10000000001', amount: verifyBody.amount, invoiceMonth: verifyBody.invoiceMonth, due: verifyBody.due } }, DEFAULT_PROVIDERS, {}).sngpl.ownerShareAmount, 2400);
+
+  // 2. If DOM elements already loaded before trailing resource timed out, no retry navigation is wasted
+  const domShortcutEnv = buildNavTestBrowser({ failCount: 1, domReadyOnTimeout: true });
+  const wShortcut = createWorker({
+    now: () => new Date('2026-12-10T12:00:00Z'),
+    browserClient: domShortcutEnv.client,
+    fetch: withJwkMock(async () => {
+      throw new Error('Unexpected fetch');
+    })
+  });
+  const shortcutRes = await wShortcut.fetch(
+    authedPost({ provider: 'sngpl', account: '10000000001', month: '2026-12', allowLatest: true }, token),
+    { MYBROWSER: {} }
+  );
+  assert.equal(shortcutRes.status, 200);
+  assert.equal((await shortcutRes.json()).needsCaptcha, true);
+  assert.equal(domShortcutEnv.stats().navCalls.length, 1);
+
+  // 3. Persistent navigation timeout stops after 1 controlled retry (2 attempts total), closes failed browser, and returns 502
+  const failEnv = buildNavTestBrowser({ failCount: 5, domReadyOnTimeout: false });
+  const wFail = createWorker({
+    now: () => new Date('2026-12-10T12:00:00Z'),
+    browserClient: failEnv.client,
+    fetch: withJwkMock(async () => {
+      throw new Error('Unexpected fetch');
+    })
+  });
+  const failRes = await wFail.fetch(
+    authedPost({ provider: 'sngpl', account: '10000000001', month: '2026-12', allowLatest: true }, token),
+    { MYBROWSER: {} }
+  );
+  assert.equal(failRes.status, 502);
+  const failBody = await failRes.json();
+  assert.equal(failBody.ok, false);
+  assert.match(failBody.message, /SNGPL browser session error: Navigation timeout/);
+  assert.equal(failEnv.stats().navCalls.length, 2); // never retries infinitely
+  assert.equal(failEnv.stats().closedCount, 1); // failed browser session closed cleanly
+});
+
+test('SNGPL real-world layout guards: preserves tables containing Income Tax Rs./Gross Bill Rs., aligns shifted stacked headers, and parses multi-line wrapped payable cells', () => {
+  // 1. SNGPL summary table that includes "Income Tax Rs." and "Gross Bill Rs." MUST NOT be discarded
+  const sngplWithTaxRowsHtml = `
+    <html>
+      <body>
+        <table class="bill-wrapper">
+          <tr><td>BILLING MONTH</td><td>NOV-2026</td></tr>
+          <tr><td>Current Gas Charges</td><td>5,994.40</td></tr>
+          <tr><td>Income Tax Rs.</td><td>0</td></tr>
+          <tr><td>Gross Bill Rs.</td><td>6,000</td></tr>
+          <tr><td>Arrears</td><td>0</td></tr>
+          <tr><td>DUE DATE</td><td>08-12-2026</td></tr>
+          <tr><td>PAYABLE WITHIN<br>DUE DATE<br>(08-12-2026)<br>(Rs.)<br>6,000 *</td><td>PAYABLE AFTER DUE DATE: 6,600</td></tr>
+        </table>
+      </body>
+    </html>
+  `;
+  const taxTableParsed = parseSngplBillDetails(sngplWithTaxRowsHtml);
+  assert.equal(taxTableParsed.amount, 6000);
+  assert.equal(taxTableParsed.payableWithinDueDate, 6000);
+  assert.equal(taxTableParsed.currentBill, 5994.4);
+  assert.equal(taxTableParsed.due, '2026-12-08');
+  assert.equal(taxTableParsed.billMonth, '2026-11');
+
+  // 2. Stacked plain-text stub where Consumer No. & Issue Date precede Due Date and Payable Within Due Date
+  const shiftedStackedText = `
+    SUI NORTHERN GAS PIPELINES LIMITED
+    Current Bill: 5,994.40
+    Arrears: 0
+    Consumer No
+    Billing Month
+    Issue Date
+    Due Date
+    Payable Within Due Date
+    Late Payment Surcharge
+    Payable After Due Date
+    10000000001
+    NOV-2026
+    24-11-2026
+    08-12-2026
+    6,000
+    600
+    6,600
+  `;
+  const stackedParsed = parseSngplBillDetails(shiftedStackedText);
+  assert.equal(stackedParsed.amount, 6000);
+  assert.equal(stackedParsed.payableWithinDueDate, 6000);
+  assert.equal(stackedParsed.currentBill, 5994.4);
+  assert.equal(stackedParsed.due, '2026-12-08');
+  assert.equal(stackedParsed.billMonth, '2026-11');
+  assert.equal(stackedParsed.latePaymentSurcharge, 600);
+});

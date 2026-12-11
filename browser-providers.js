@@ -23,14 +23,26 @@ async function getActivePage(browser) {
   return page;
 }
 
-async function waitForImgReady(page, selector) {
-  await page.waitForSelector(selector, { visible: true, timeout: 15000 });
+const SNGPL_LOGIN_URL = 'https://www.sngpl.com.pk/login.jsp?mdids=85';
+const SNGPL_HOME_URL = 'https://www.sngpl.com.pk/';
+const SNGPL_NAV_TIMEOUT_MS = 22000;
+const SNGPL_RETRY_TIMEOUT_MS = 18000;
+const SNGPL_ELEMENT_TIMEOUT_MS = 10000;
+const SNGPL_BLOCKED_HOST_RE =
+  /(?:^|\.)(?:google-analytics\.com|googletagmanager\.com|doubleclick\.net|googlesyndication\.com|googleadservices\.com|facebook\.net|facebook\.com|connect\.facebook\.net|twitter\.com|x\.com|youtube\.com|youtu\.be|vimeo\.com|fonts\.googleapis\.com|fonts\.gstatic\.com|cdnjs\.cloudflare\.com|addthis\.com|tawk\.to|hotjar\.com|clarity\.ms)$/i;
+const SNGPL_BLOAT_ASSET_RE =
+  /(?:mmenu|owl\.carousel|waypoints|animate\.css|aos\.css|slick\.css|all\.min\.js|bootstrap5\.3\.3\.bundle|popper\.min\.js|Userlogin_script\.js)/i;
+const TRANSIENT_NAV_ERR_RE =
+  /Navigation timeout|TimeoutError|ERR_ABORTED|ERR_TIMED_OUT|ERR_CONNECTION_RESET|ERR_CONNECTION_CLOSED|ERR_NETWORK_CHANGED|ERR_FAILED/i;
+
+async function waitForImgReady(page, selector, timeout = 15000) {
+  await page.waitForSelector(selector, { visible: true, timeout });
   await page.waitForFunction(
     (sel) => {
       const img = document.querySelector(sel);
       return Boolean(img && img.complete && img.naturalWidth > 0);
     },
-    { timeout: 15000 },
+    { timeout },
     selector
   );
 }
@@ -42,12 +54,161 @@ async function screenshotElementDataUrl(page, selector) {
   return `data:image/png;base64,${base64}`;
 }
 
+async function safeCloseBrowser(browser) {
+  if (!browser) return;
+  let closeTimer;
+  let closed = false;
+  try {
+    await Promise.race([
+      Promise.resolve()
+        .then(() => browser.close?.())
+        .then(() => {
+          closed = true;
+        })
+        .catch(() => {
+          closed = true;
+        }),
+      new Promise((resolve) => {
+        closeTimer = setTimeout(resolve, 3000);
+      })
+    ]);
+  } finally {
+    if (closeTimer) clearTimeout(closeTimer);
+  }
+  if (!closed) {
+    await browser.disconnect?.().catch(() => {});
+  }
+}
+
+async function attachSngplRequestFilter(page) {
+  if (!page || typeof page.setRequestInterception !== 'function') {
+    return async () => {};
+  }
+  const onRequest = (req) => {
+    const reqUrl = typeof req.url === 'function' ? req.url() : '';
+    if (!reqUrl || reqUrl.startsWith('data:') || reqUrl.startsWith('blob:')) {
+      Promise.resolve(req.continue()).catch(() => {});
+      return;
+    }
+    let host = '';
+    try {
+      host = new URL(reqUrl).hostname;
+    } catch {
+      host = '';
+    }
+    if (host && SNGPL_BLOCKED_HOST_RE.test(host)) {
+      Promise.resolve(req.abort('blockedbyclient')).catch(() => {});
+      return;
+    }
+    if (SNGPL_BLOAT_ASSET_RE.test(reqUrl)) {
+      Promise.resolve(req.abort('blockedbyclient')).catch(() => {});
+      return;
+    }
+    const type = typeof req.resourceType === 'function' ? req.resourceType() : '';
+    if (type === 'font' || type === 'media' || type === 'texttrack' || type === 'eventsource' || type === 'websocket' || type === 'manifest') {
+      Promise.resolve(req.abort('blockedbyclient')).catch(() => {});
+      return;
+    }
+    if (type === 'image' && !/captcha/i.test(reqUrl)) {
+      Promise.resolve(req.abort('blockedbyclient')).catch(() => {});
+      return;
+    }
+    Promise.resolve(req.continue()).catch(() => {});
+  };
+
+  await page.setRequestInterception(true).catch(() => {});
+  page.on('request', onRequest);
+  return async () => {
+    page.off?.('request', onRequest);
+    await page.setRequestInterception(false).catch(() => {});
+  };
+}
+
+async function hasSngplLoginDom(page) {
+  if (!page || typeof page.evaluate !== 'function') return false;
+  return page
+    .evaluate(() => Boolean(document.querySelector('#consumer') && document.querySelector('#txtCaptcha') && document.querySelector('#captchaimg')))
+    .catch(() => false);
+}
+
+async function waitForSngplLoginElements(page) {
+  await page.waitForSelector('#consumer', { timeout: 8000 });
+  if (typeof page.waitForSelector === 'function') {
+    await page.waitForSelector('#txtCaptcha', { timeout: 8000 });
+  }
+  await waitForImgReady(page, '#captchaimg', SNGPL_ELEMENT_TIMEOUT_MS);
+}
+
+async function navigateSngplLoginPage(browser, initialPage) {
+  let activePage = initialPage;
+  let detachFilter = await attachSngplRequestFilter(activePage);
+
+  try {
+    try {
+      await activePage.goto(SNGPL_LOGIN_URL, {
+        waitUntil: 'domcontentloaded',
+        timeout: SNGPL_NAV_TIMEOUT_MS
+      });
+    } catch (navErr) {
+      if (await hasSngplLoginDom(activePage)) {
+        return { page: activePage, detachFilter };
+      }
+      if (!TRANSIENT_NAV_ERR_RE.test(String(navErr?.message || ''))) {
+        throw navErr;
+      }
+
+      // Single controlled retry for transient SNGPL navigation timeouts/resets
+      await delay(300);
+      if (/ERR_ABORTED/i.test(String(navErr?.message || ''))) {
+        await activePage
+          .goto(SNGPL_HOME_URL, { waitUntil: 'domcontentloaded', timeout: 8000 })
+          .catch(() => {});
+        try {
+          await activePage.goto(SNGPL_LOGIN_URL, {
+            waitUntil: 'domcontentloaded',
+            timeout: SNGPL_RETRY_TIMEOUT_MS
+          });
+        } catch (retryErr) {
+          if (!(await hasSngplLoginDom(activePage))) throw retryErr;
+        }
+      } else {
+        if (typeof browser.newPage === 'function') {
+          const prevPage = activePage;
+          const prevDetach = detachFilter;
+          const freshPage = await browser.newPage();
+          await freshPage.setCacheEnabled?.(false).catch(() => {});
+          await freshPage.setUserAgent?.(DESKTOP_UA).catch(() => {});
+          await freshPage.setViewport?.({ width: 1280, height: 900 }).catch(() => {});
+          await prevDetach().catch(() => {});
+          await prevPage.close?.().catch(() => {});
+          activePage = freshPage;
+          detachFilter = await attachSngplRequestFilter(activePage);
+        }
+        try {
+          await activePage.goto(SNGPL_LOGIN_URL, {
+            waitUntil: 'domcontentloaded',
+            timeout: SNGPL_RETRY_TIMEOUT_MS
+          });
+        } catch (retryErr) {
+          if (!(await hasSngplLoginDom(activePage))) throw retryErr;
+        }
+      }
+    }
+
+    await waitForSngplLoginElements(activePage);
+    return { page: activePage, detachFilter };
+  } catch (err) {
+    await detachFilter().catch(() => {});
+    throw err;
+  }
+}
+
 export async function closeBrowserSession(env, sessionId, client = null) {
   if (!env?.MYBROWSER || !sessionId) return;
   try {
     const pup = await resolvePuppeteerClient(client);
     const browser = await pup.connect(env.MYBROWSER, sessionId);
-    await browser.close();
+    await safeCloseBrowser(browser);
   } catch {
     // Session may already be closed or expired
   }
@@ -60,7 +221,8 @@ export async function initBrowserCaptchaSession({
   encodeSession
 }) {
   const pup = await resolvePuppeteerClient(client);
-  const browser = await pup.launch(env.MYBROWSER, { keep_alive: 300_000 });
+  const keepAliveMs = provider === 'sngpl' ? 180_000 : 300_000;
+  const browser = await pup.launch(env.MYBROWSER, { keep_alive: keepAliveMs });
   try {
     const sessionId = browser.sessionId();
     const page = await getActivePage(browser);
@@ -85,28 +247,19 @@ export async function initBrowserCaptchaSession({
     }
 
     if (provider === 'sngpl') {
+      const { page: readyPage, detachFilter } = await navigateSngplLoginPage(browser, page);
+      let captchaDataUrl;
       try {
-        await page.goto('https://www.sngpl.com.pk/login.jsp?mdids=85', {
-          waitUntil: 'domcontentloaded',
-          timeout: 25000
-        });
-      } catch (navErr) {
-        if (!/ERR_ABORTED/i.test(navErr.message)) throw navErr;
-        // Fallback: load homepage first in the same browser session, then navigate
-        await page.goto('https://www.sngpl.com.pk/', { waitUntil: 'domcontentloaded', timeout: 25000 });
-        await page.goto('https://www.sngpl.com.pk/login.jsp?mdids=85', {
-          waitUntil: 'domcontentloaded',
-          timeout: 25000
-        });
+        captchaDataUrl = await screenshotElementDataUrl(readyPage, '#captchaimg');
+      } finally {
+        await detachFilter().catch(() => {});
       }
-      await waitForImgReady(page, '#captchaimg');
-      const captchaDataUrl = await screenshotElementDataUrl(page, '#captchaimg');
       await browser.disconnect();
       return {
         ok: false,
         needsCaptcha: true,
         provider: 'sngpl',
-        officialUrl: 'https://www.sngpl.com.pk/login.jsp?mdids=85',
+        officialUrl: SNGPL_LOGIN_URL,
         sessionToken: encodeSession({ provider: 'sngpl', mode: 'browser', sessionId }),
         captchaDataUrl
       };
@@ -114,7 +267,7 @@ export async function initBrowserCaptchaSession({
 
     throw new Error(`Unsupported browser provider: ${provider}`);
   } catch (err) {
-    await browser.close().catch(() => {});
+    await safeCloseBrowser(browser);
     throw err;
   }
 }
@@ -195,8 +348,8 @@ export async function refreshBrowserCaptchaSession({
 
     throw new Error(`Unsupported browser provider: ${provider}`);
   } catch {
-    await browser.close().catch(() => {});
-    return initBrowserCaptchaSession({ provider, env, client, encodeSession });
+    await safeCloseBrowser(browser);
+    return initBrowserCaptchaSession({ provider, env, client: pup, encodeSession });
   }
 }
 
@@ -485,13 +638,24 @@ export async function verifySngplInBrowser({
       .waitForResponse((res) => res.url().includes('/viewbill'), { timeout: 20000 })
       .catch(() => null);
     let popupSettled = null;
+    let popupTimer = null;
+    const onPopup = (p) => {
+      if (popupTimer) {
+        clearTimeout(popupTimer);
+        popupTimer = null;
+      }
+      popupSettled = p;
+      popupResolve?.(p);
+    };
+    let popupResolve = null;
     const popupPromise = new Promise((resolve) => {
-      const timer = setTimeout(() => resolve(null), 10000);
-      page.once('popup', (p) => {
-        clearTimeout(timer);
-        popupSettled = p;
-        resolve(p);
-      });
+      popupResolve = resolve;
+      popupTimer = setTimeout(() => {
+        popupTimer = null;
+        page.off?.('popup', onPopup);
+        resolve(null);
+      }, 10000);
+      page.once('popup', onPopup);
     });
 
     await page.waitForSelector('#consumer', { timeout: 10000 });
@@ -513,8 +677,21 @@ export async function verifySngplInBrowser({
     const errMsg = dialogMsg || (/invalid\s*captcha|bill is not available|incorrect consumer|login required/i.test(viewbillText) ? viewbillText : '');
     let popup = popupSettled;
     if (!popup && !errMsg) {
-      popup = await Promise.race([popupPromise, delay(4000).then(() => null)]);
+      let waitTimer = null;
+      const waitMs = /<table|payable|current\s*(?:gas\s*)?(?:bill|charges)/i.test(viewbillText) ? 1500 : 4000;
+      popup = await Promise.race([
+        popupPromise,
+        new Promise((resolve) => {
+          waitTimer = setTimeout(() => resolve(null), waitMs);
+        })
+      ]);
+      if (waitTimer) clearTimeout(waitTimer);
     }
+    if (popupTimer) {
+      clearTimeout(popupTimer);
+      popupTimer = null;
+    }
+    page.off?.('popup', onPopup);
     if (!popup && !errMsg && typeof browser.pages === 'function') {
       const allPages = await browser.pages().catch(() => []);
       popup = allPages.find((p) => p !== page) || null;
@@ -578,12 +755,19 @@ export async function verifySngplInBrowser({
       } else {
         await delay(500);
       }
-      const popData = await popup
-        .evaluate(() => ({
-          text: document.body?.innerText || '',
-          html: document.documentElement?.outerHTML || ''
-        }))
-        .catch(() => ({ text: '', html: '' }));
+      let evalTimer = null;
+      const popData = await Promise.race([
+        popup
+          .evaluate(() => ({
+            text: document.body?.innerText || '',
+            html: document.documentElement?.outerHTML || ''
+          }))
+          .catch(() => ({ text: '', html: '' })),
+        new Promise((resolve) => {
+          evalTimer = setTimeout(() => resolve({ text: '', html: '' }), 3000);
+        })
+      ]);
+      if (evalTimer) clearTimeout(evalTimer);
       if (popData.text && popData.text.trim().length > 20) {
         renderedText = popData.text;
       }
@@ -707,7 +891,7 @@ export async function verifySngplInBrowser({
     };
   } finally {
     if (!keepAliveOnRetry) {
-      await browser.close().catch(() => {});
+      await safeCloseBrowser(browser);
     }
   }
 }
