@@ -63,20 +63,16 @@ service cloud.firestore {
       return !('ownerUid' in data) || data.ownerUid == null || data.ownerUid == '';
     }
 
+    function isHouseholdMemberData(data) {
+      let uid = request.auth.uid;
+      return ('memberIds' in data && data.memberIds is list && uid in data.memberIds)
+        || ('ownerUid' in data && data.ownerUid == uid);
+    }
+
     function isHouseholdMember(householdId) {
       return isAuthenticated()
         && exists(/databases/$(database)/documents/households/$(householdId))
-        && (
-          (
-            'memberIds' in householdDoc(householdId).data
-            && householdDoc(householdId).data.memberIds is list
-            && request.auth.uid in householdDoc(householdId).data.memberIds
-          )
-          || (
-            'ownerUid' in householdDoc(householdId).data
-            && householdDoc(householdId).data.ownerUid == request.auth.uid
-          )
-        );
+        && isHouseholdMemberData(householdDoc(householdId).data);
     }
 
     function hasExplicitLegacyOwner(data) {
@@ -88,12 +84,13 @@ service cloud.firestore {
     }
 
     function isLegacyOwnerData(householdId, data) {
+      let uid = request.auth.uid;
       return hasNoOwnerUid(data)
         && (
-          ('ownerId' in data && data.ownerId == request.auth.uid)
-          || ('createdBy' in data && data.createdBy == request.auth.uid)
-          || ('createdByUid' in data && data.createdByUid == request.auth.uid)
-          || ('adminUid' in data && data.adminUid == request.auth.uid)
+          ('ownerId' in data && data.ownerId == uid)
+          || ('createdBy' in data && data.createdBy == uid)
+          || ('createdByUid' in data && data.createdByUid == uid)
+          || ('adminUid' in data && data.adminUid == uid)
           || (isVerifiedEmail() && 'ownerEmail' in data && data.ownerEmail is string && data.ownerEmail.lower() == callerEmail())
           || (
             !hasExplicitLegacyOwner(data)
@@ -101,65 +98,81 @@ service cloud.firestore {
               (
                 'members' in data
                 && data.members is map
-                && request.auth.uid in data.members
-                && data.members[request.auth.uid] is map
-                && data.members[request.auth.uid].role in ['owner', 'admin']
+                && uid in data.members
+                && data.members[uid] is map
+                && data.members[uid].role in ['owner', 'admin']
               )
               || (
                 'memberRoles' in data
                 && data.memberRoles is map
-                && request.auth.uid in data.memberRoles
-                && data.memberRoles[request.auth.uid] in ['owner', 'admin']
+                && uid in data.memberRoles
+                && data.memberRoles[uid] in ['owner', 'admin']
               )
               || (
                 'memberIds' in data
                 && data.memberIds is list
                 && data.memberIds.size() == 1
-                && request.auth.uid in data.memberIds
+                && uid in data.memberIds
                 && (!('members' in data) || !(data.members is map) || data.members.size() <= 1)
               )
               || (
-                householdId == ('hh_' + request.auth.uid)
-                && (!('memberIds' in data) || !(data.memberIds is list) || data.memberIds.size() == 0 || (data.memberIds.size() == 1 && request.auth.uid in data.memberIds))
+                householdId == ('hh_' + uid)
+                && (!('memberIds' in data) || !(data.memberIds is list) || data.memberIds.size() == 0 || (data.memberIds.size() == 1 && uid in data.memberIds))
               )
             )
           )
         );
     }
 
+    function isActiveViewerData(data, householdId) {
+      return data.viewerUid == request.auth.uid
+        && data.householdId == householdId
+        && data.role == 'father'
+        && data.status == 'active';
+    }
+
     function isHouseholdViewer(householdId) {
       return isAuthenticated()
         && exists(/databases/$(database)/documents/households/$(householdId)/viewerAccess/$(request.auth.uid))
-        && get(/databases/$(database)/documents/households/$(householdId)/viewerAccess/$(request.auth.uid)).data.viewerUid == request.auth.uid
-        && get(/databases/$(database)/documents/households/$(householdId)/viewerAccess/$(request.auth.uid)).data.householdId == householdId
-        && get(/databases/$(database)/documents/households/$(householdId)/viewerAccess/$(request.auth.uid)).data.role == 'father'
-        && get(/databases/$(database)/documents/households/$(householdId)/viewerAccess/$(request.auth.uid)).data.status == 'active';
+        && isActiveViewerData(
+          get(/databases/$(database)/documents/households/$(householdId)/viewerAccess/$(request.auth.uid)).data,
+          householdId
+        );
+    }
+
+    function isHouseholdOwnerData(householdId, data) {
+      return ('ownerUid' in data && data.ownerUid == request.auth.uid)
+        || isLegacyOwnerData(householdId, data);
     }
 
     function isHouseholdOwner(householdId) {
       return isAuthenticated()
         && exists(/databases/$(database)/documents/households/$(householdId))
-        && (
-          ('ownerUid' in householdDoc(householdId).data
-            && householdDoc(householdId).data.ownerUid == request.auth.uid)
-          || isLegacyOwnerData(householdId, householdDoc(householdId).data)
-        );
+        && isHouseholdOwnerData(householdId, householdDoc(householdId).data);
+    }
+
+    function isPendingInviteData(data, householdId, expectedRole) {
+      return data.status == 'pending'
+        && data.householdId == householdId
+        && data.inviteeEmail == callerEmail()
+        && data.role == expectedRole;
     }
 
     function hasPendingInviteWithRole(householdId, expectedRole) {
       return isVerifiedEmail()
         && exists(/databases/$(database)/documents/households/$(householdId)/invitations/$(callerEmail()))
-        && get(/databases/$(database)/documents/households/$(householdId)/invitations/$(callerEmail())).data.status == 'pending'
-        && get(/databases/$(database)/documents/households/$(householdId)/invitations/$(callerEmail())).data.householdId == householdId
-        && get(/databases/$(database)/documents/households/$(householdId)/invitations/$(callerEmail())).data.inviteeEmail == callerEmail()
-        && get(/databases/$(database)/documents/households/$(householdId)/invitations/$(callerEmail())).data.role == expectedRole;
+        && isPendingInviteData(
+          get(/databases/$(database)/documents/households/$(householdId)/invitations/$(callerEmail())).data,
+          householdId,
+          expectedRole
+        );
     }
 
-    function validSelfMemberEntry(entry, expectedRole) {
-      return entry is map
-        && hasNoForbiddenKeys(entry)
-        && entry.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'role', 'joinedAt'])
-        && entry.keys().hasAll(['uid', 'role'])
+    function validSelfMemberEntryFields(entry, expectedRole) {
+      let keys = entry.keys();
+      return hasNoForbiddenKeys(entry)
+        && keys.hasOnly(['uid', 'email', 'displayName', 'photoURL', 'role', 'joinedAt'])
+        && keys.hasAll(['uid', 'role'])
         && entry.uid == request.auth.uid
         && entry.role == expectedRole
         && (!('email' in entry) || (entry.email is string && entry.email.size() <= 200))
@@ -168,48 +181,58 @@ service cloud.firestore {
         && (!('joinedAt' in entry) || (entry.joinedAt is string || entry.joinedAt is timestamp));
     }
 
+    function validSelfMemberEntry(entry, expectedRole) {
+      return entry is map && validSelfMemberEntryFields(entry, expectedRole);
+    }
+
     function onlySelfMemberMapChanged(expectedRole) {
-      return request.resource.data.members is map
-        && request.auth.uid in request.resource.data.members
-        && validSelfMemberEntry(request.resource.data.members[request.auth.uid], expectedRole)
+      let uid = request.auth.uid;
+      return 'members' in request.resource.data
+        && request.resource.data.members is map
+        && uid in request.resource.data.members
+        && validSelfMemberEntry(request.resource.data.members[uid], expectedRole)
         && (
           (
             'members' in resource.data
             && resource.data.members is map
-            && request.resource.data.members.diff(resource.data.members).affectedKeys().hasOnly([request.auth.uid])
+            && request.resource.data.members.diff(resource.data.members).affectedKeys().hasOnly([uid])
           )
           || (
             (!('members' in resource.data) || !(resource.data.members is map))
-            && request.resource.data.members.keys().hasOnly([request.auth.uid])
+            && request.resource.data.members.keys().hasOnly([uid])
           )
         );
     }
 
     function isValidCousinJoin(householdId) {
-      return hasPendingInviteWithRole(householdId, 'cousin')
-        && 'ownerUid' in resource.data
-        && request.auth.uid != resource.data.ownerUid
-        && 'memberIds' in resource.data
-        && resource.data.memberIds is list
-        && !(request.auth.uid in resource.data.memberIds)
-        && (!('viewerIds' in resource.data) || !(resource.data.viewerIds is list) || !(request.auth.uid in resource.data.viewerIds))
-        && !exists(/databases/$(database)/documents/households/$(householdId)/viewerAccess/$(request.auth.uid))
-        && request.resource.data.ownerUid == resource.data.ownerUid
-        && request.resource.data.memberIds is list
-        && request.resource.data.memberIds.hasAll(resource.data.memberIds)
-        && request.resource.data.memberIds.size() == resource.data.memberIds.size() + 1
-        && request.resource.data.memberIds.removeAll(resource.data.memberIds).hasOnly([request.auth.uid])
-        && request.auth.uid in request.resource.data.memberIds
+      let uid = request.auth.uid;
+      let prev = resource.data;
+      let next = request.resource.data;
+      return hasNoForbiddenKeys(next)
+        && next.diff(prev).affectedKeys().hasOnly(['memberIds', 'members', 'updatedAt'])
+        && 'ownerUid' in prev
+        && uid != prev.ownerUid
+        && next.ownerUid == prev.ownerUid
+        && 'memberIds' in prev
+        && prev.memberIds is list
+        && !(uid in prev.memberIds)
+        && (!('viewerIds' in prev) || !(prev.viewerIds is list) || !(uid in prev.viewerIds))
+        && 'memberIds' in next
+        && next.memberIds is list
+        && next.memberIds.size() == prev.memberIds.size() + 1
+        && next.memberIds.hasAll(prev.memberIds)
+        && next.memberIds.removeAll(prev.memberIds).hasOnly([uid])
+        && uid in next.memberIds
         && onlySelfMemberMapChanged('cousin')
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds', 'members', 'updatedAt'])
-        && hasNoForbiddenKeys(request.resource.data);
+        && hasPendingInviteWithRole(householdId, 'cousin')
+        && !exists(/databases/$(database)/documents/households/$(householdId)/viewerAccess/$(uid));
     }
 
-    function validViewerAccessDoc(data, householdId, viewerUid) {
-      return data is map
-        && hasNoForbiddenKeys(data)
-        && data.keys().hasOnly(['householdId', 'householdName', 'viewerUid', 'viewerEmail', 'displayName', 'photoURL', 'role', 'status', 'joinedAt', 'updatedAt'])
-        && data.keys().hasAll(['householdId', 'viewerUid', 'role', 'status'])
+    function validViewerAccessDocFields(data, householdId, viewerUid) {
+      let keys = data.keys();
+      return hasNoForbiddenKeys(data)
+        && keys.hasOnly(['householdId', 'householdName', 'viewerUid', 'viewerEmail', 'displayName', 'photoURL', 'role', 'status', 'joinedAt', 'updatedAt'])
+        && keys.hasAll(['householdId', 'viewerUid', 'role', 'status'])
         && data.householdId == householdId
         && data.viewerUid == viewerUid
         && data.role == 'father'
@@ -222,38 +245,53 @@ service cloud.firestore {
         && (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
-    function isValidFatherJoin(householdId, viewerUid) {
-      return isOwner(viewerUid)
-        && hasPendingInviteWithRole(householdId, 'father')
-        && exists(/databases/$(database)/documents/households/$(householdId))
-        && !isHouseholdMember(householdId)
-        && validViewerAccessDoc(request.resource.data, householdId, viewerUid);
+    function validViewerAccessDoc(data, householdId, viewerUid) {
+      return data is map && validViewerAccessDocFields(data, householdId, viewerUid);
     }
 
-    function validViewerItem(item, expectedId) {
-      return item is map
-        && item.keys().hasOnly(['id', 'name', 'available', 'isDuplicate', 'duplicateOf', 'ownerShare', 'ownerShareAmount', 'invoiceMonth', 'due'])
-        && item.keys().hasAll(['id', 'name', 'available', 'isDuplicate', 'duplicateOf', 'ownerShare', 'ownerShareAmount', 'invoiceMonth', 'due'])
-        && item.id == expectedId
+    function isValidFatherJoin(householdId, viewerUid) {
+      return isOwner(viewerUid)
+        && validViewerAccessDoc(request.resource.data, householdId, viewerUid)
+        && hasPendingInviteWithRole(householdId, 'father')
+        && !isHouseholdMember(householdId);
+    }
+
+    function validViewerItemValues(item, expectedId) {
+      let avail = item.available;
+      let isDup = item.isDuplicate;
+      let dupOf = item.duplicateOf;
+      let invMonth = item.invoiceMonth;
+      return item.id == expectedId
         && item.name is string
         && item.name.size() > 0
         && item.name.size() <= 80
-        && item.available is bool
-        && item.isDuplicate is bool
-        && !(item.available && item.isDuplicate)
-        && item.duplicateOf is string
-        && (item.duplicateOf == '' || item.duplicateOf.matches('^[0-9]{4}-(0[1-9]|1[0-2])$'))
+        && avail is bool
+        && isDup is bool
+        && !(avail && isDup)
+        && dupOf is string
+        && (dupOf == '' || dupOf.matches('^[0-9]{4}-(0[1-9]|1[0-2])$'))
         && item.ownerShare is number
         && item.ownerShare >= 0
         && item.ownerShare <= 100
         && (
-          (item.available == true && item.ownerShareAmount is number && item.ownerShareAmount >= 0)
-          || (item.available == false && item.ownerShareAmount == null)
+          (avail == true && item.ownerShareAmount is number && item.ownerShareAmount >= 0)
+          || (avail == false && item.ownerShareAmount == null)
         )
-        && item.invoiceMonth is string
-        && (item.invoiceMonth == '' || item.invoiceMonth.matches('^[0-9]{4}-(0[1-9]|1[0-2])$'))
+        && invMonth is string
+        && (invMonth == '' || invMonth.matches('^[0-9]{4}-(0[1-9]|1[0-2])$'))
         && item.due is string
         && item.due.size() <= 32;
+    }
+
+    function validViewerItemFields(item, expectedId) {
+      let keys = item.keys();
+      return keys.hasOnly(['id', 'name', 'available', 'isDuplicate', 'duplicateOf', 'ownerShare', 'ownerShareAmount', 'invoiceMonth', 'due'])
+        && keys.hasAll(['id', 'name', 'available', 'isDuplicate', 'duplicateOf', 'ownerShare', 'ownerShareAmount', 'invoiceMonth', 'due'])
+        && validViewerItemValues(item, expectedId);
+    }
+
+    function validViewerItem(item, expectedId) {
+      return item is map && validViewerItemFields(item, expectedId);
     }
 
     function safeViewerItemsMap(items) {
@@ -266,11 +304,10 @@ service cloud.firestore {
         && (!('security' in items) || validViewerItem(items.security, 'security'));
     }
 
-    function validViewerSummary(data, monthId) {
-      return data is map
-        && data.keys().hasOnly(['month', 'ownerShareTotal', 'recordedBillCount', 'pendingBillCount', 'duplicateCount', 'complete', 'missingProviders', 'items', 'updatedAt'])
-        && data.keys().hasAll(['month', 'ownerShareTotal', 'recordedBillCount', 'pendingBillCount', 'duplicateCount', 'complete', 'missingProviders', 'items'])
-        && data.month is string
+    function validViewerSummaryValues(data, monthId) {
+      let pending = data.pendingBillCount;
+      let missing = data.missingProviders;
+      return data.month is string
         && data.month == monthId
         && data.month.matches('^[0-9]{4}-(0[1-9]|1[0-2])$')
         && data.ownerShareTotal is number
@@ -278,19 +315,30 @@ service cloud.firestore {
         && data.recordedBillCount is int
         && data.recordedBillCount >= 0
         && data.recordedBillCount <= 5
-        && data.pendingBillCount is int
-        && data.pendingBillCount >= 0
-        && data.pendingBillCount <= 5
+        && pending is int
+        && pending >= 0
+        && pending <= 5
         && data.duplicateCount is int
         && data.duplicateCount >= 0
         && data.duplicateCount <= 5
         && data.complete is bool
-        && data.complete == (data.pendingBillCount == 0)
-        && data.missingProviders is list
-        && data.missingProviders.size() <= 5
-        && ['iesco', 'sngpl', 'nayatel', 'rwasa', 'security'].hasAll(data.missingProviders)
+        && data.complete == (pending == 0)
+        && missing is list
+        && missing.size() <= 5
+        && ['iesco', 'sngpl', 'nayatel', 'rwasa', 'security'].hasAll(missing)
         && (!('updatedAt' in data) || data.updatedAt is timestamp)
         && safeViewerItemsMap(data.items);
+    }
+
+    function validViewerSummaryFields(data, monthId) {
+      let keys = data.keys();
+      return keys.hasOnly(['month', 'ownerShareTotal', 'recordedBillCount', 'pendingBillCount', 'duplicateCount', 'complete', 'missingProviders', 'items', 'updatedAt'])
+        && keys.hasAll(['month', 'ownerShareTotal', 'recordedBillCount', 'pendingBillCount', 'duplicateCount', 'complete', 'missingProviders', 'items'])
+        && validViewerSummaryValues(data, monthId);
+    }
+
+    function validViewerSummary(data, monthId) {
+      return data is map && validViewerSummaryFields(data, monthId);
     }
 
     // Personal user profile, legacy backups, and strictly private expenses
@@ -425,23 +473,25 @@ service cloud.firestore {
         && request.resource.data.memberIds is list
         && request.auth.uid in request.resource.data.memberIds
         && hasNoForbiddenKeys(request.resource.data);
-      allow update: if (
-        'ownerUid' in resource.data
-        && resource.data.ownerUid == request.auth.uid
-        && request.resource.data.ownerUid == resource.data.ownerUid
-        && request.resource.data.memberIds is list
-        && request.auth.uid in request.resource.data.memberIds
-        && hasNoForbiddenKeys(request.resource.data)
-      ) || (
-        isLegacyOwnerData(householdId, resource.data)
-        && request.resource.data.ownerUid == request.auth.uid
-        && request.resource.data.memberIds is list
-        && request.auth.uid in request.resource.data.memberIds
-        && (!('memberIds' in resource.data) || !(resource.data.memberIds is list) || (request.resource.data.memberIds.hasAll(resource.data.memberIds) && request.resource.data.memberIds.removeAll(resource.data.memberIds).hasOnly([request.auth.uid])))
-        && onlySelfMemberMapChanged('owner')
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ownerUid', 'members', 'memberIds', 'updatedAt'])
-        && hasNoForbiddenKeys(request.resource.data)
-      ) || isValidCousinJoin(householdId);
+      allow update: if isAuthenticated() && (
+        (
+          'ownerUid' in resource.data
+          && resource.data.ownerUid == request.auth.uid
+          && request.resource.data.ownerUid == resource.data.ownerUid
+          && request.resource.data.memberIds is list
+          && request.auth.uid in request.resource.data.memberIds
+          && hasNoForbiddenKeys(request.resource.data)
+        ) || (
+          isLegacyOwnerData(householdId, resource.data)
+          && request.resource.data.ownerUid == request.auth.uid
+          && request.resource.data.memberIds is list
+          && request.auth.uid in request.resource.data.memberIds
+          && (!('memberIds' in resource.data) || !(resource.data.memberIds is list) || (request.resource.data.memberIds.hasAll(resource.data.memberIds) && request.resource.data.memberIds.removeAll(resource.data.memberIds).hasOnly([request.auth.uid])))
+          && onlySelfMemberMapChanged('owner')
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ownerUid', 'members', 'memberIds', 'updatedAt'])
+          && hasNoForbiddenKeys(request.resource.data)
+        ) || isValidCousinJoin(householdId)
+      );
       allow delete: if isAuthenticated()
         && 'ownerUid' in resource.data
         && resource.data.ownerUid == request.auth.uid;
@@ -539,8 +589,11 @@ service cloud.firestore {
               && request.resource.data.status == 'cancelled'
             )
           );
-        allow delete: if isHouseholdOwner(householdId)
-          || (isHouseholdMember(householdId) && resource.data.paidByUid == request.auth.uid && resource.data.status == 'pending_confirmation');
+        allow delete: if (isAuthenticated()
+          && resource.data.paidByUid == request.auth.uid
+          && resource.data.status == 'pending_confirmation'
+          && isHouseholdMember(householdId))
+          || isHouseholdOwner(householdId);
       }
 
       match /history/{entryId} {
